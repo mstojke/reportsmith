@@ -17,10 +17,12 @@ import io
 import logging
 import re
 import os
-from typing import TYPE_CHECKING, Optional, Sequence
+import warnings
+from typing import TYPE_CHECKING, Iterable, Optional, Sequence, Union
 
 from ..elements import (
     Callout,
+    CaptionList,
     CellStyle,
     CodeBlock,
     Element,
@@ -44,15 +46,17 @@ from ..colors import to_rgb
 from ..equations import SCRIPT_FALLBACK, render_equation, tex_to_unicode, to_latin1
 from ..highlight import pdf_tokens, require_pygments
 from ..inline import Inline, InlineContent
-from ..labels import callout_title, labels_for, toc_title
-from ..numbering import Numbering
+from ..labels import callout_title, caption_list_title, labels_for, toc_title
+from ..numbering import Numbering, kind_of, listed_kinds
 from ..page import segments
+from ..theme import Theme, find_font
+from .docx import image_size, svg_size
 from ..toc import collect_entries, find_tocs, plain_text
 
 if TYPE_CHECKING:
     from ..report import Report
 
-PAGE_MARGIN = 18  # mm
+PAGE_MARGIN = 18  # mm, unless the report sets its own
 BODY_SIZE = 11
 _HEADING_SIZES = {1: 20, 2: 16, 3: 13.5, 4: 12, 5: 11, 6: 10.5}
 _TOC_TITLE_H = 10  # mm
@@ -115,9 +119,18 @@ _MONO_FONT_CANDIDATES = [
 ]
 
 
-def _find_fonts(candidates, override) -> Optional[tuple]:
+def _find_fonts(candidates, override, family: Optional[str] = None) -> Optional[tuple]:
     if override is not None:
         return tuple(override) if override else None
+    if family is not None:
+        files = find_font(family)
+        if files is not None:
+            return files
+        warnings.warn(
+            f"The theme's font {family!r} isn't installed as TrueType files, so the PDF uses a "
+            "default font; to_pdf(fonts=...) / to_pdf(mono_fonts=...) take font files",
+            stacklevel=2,
+        )
     for quad in candidates:
         if all(os.path.isfile(p) for p in quad):
             return quad
@@ -125,11 +138,12 @@ def _find_fonts(candidates, override) -> Optional[tuple]:
 
 
 class PdfRenderer:
-    """Renders a Report to a PDF document (A4).
+    """Renders a Report to a PDF document (A4 unless the report sets a page).
 
     :param fonts: optional (regular, bold, italic, bold-italic) TTF paths for
-        body text; ``None`` auto-detects a system family, ``()`` forces the
-        Latin-1 core Helvetica.
+        body text; ``None`` uses the font of the report's theme, or else
+        auto-detects a system family; ``()`` forces the Latin-1 core
+        Helvetica.
     :param mono_fonts: same, for code; falls back to core Courier.
     """
 
@@ -147,8 +161,19 @@ class PdfRenderer:
         self.unicode = False
         self.body_family = "helvetica"
         self.mono_family = "courier"
+        self._accent = _ACCENT
+        self._heading_color = _TEXT
 
     def render(self, report: "Report") -> bytes:
+        self._caption_pages: dict[int, int] = {}  # id(figure/table) -> page
+        if listed_kinds(report):
+            # Lists of figures and tables show page numbers that are only
+            # known at the end. Their length doesn't depend on them, so a
+            # first run finds the pages and a second one shows them.
+            self._render(report)
+        return self._render(report)
+
+    def _render(self, report: "Report") -> bytes:
         try:
             from fpdf import FPDF
         except ImportError:
@@ -167,11 +192,17 @@ class PdfRenderer:
             def footer(self) -> None:
                 renderer._page_band(self, report, report.footer, top=False)
 
-        pdf = _Document(format="A4")
+        page = report.page
+        top, right, bottom, left = page.box(PAGE_MARGIN)
+        theme = report.theme
+        self._accent = to_rgb(theme.accent) if theme.accent else _ACCENT
+        self._heading_color = to_rgb(theme.heading_color) if theme.heading_color else _TEXT
+
+        pdf = _Document(format="A4" if page.is_default_size else page.dimensions)
         pdf.alias_nb_pages(_PAGES_ALIAS)
-        pdf.set_margins(PAGE_MARGIN, PAGE_MARGIN)
-        pdf.set_auto_page_break(True, margin=PAGE_MARGIN)
-        self._setup_fonts(pdf)
+        pdf.set_margins(left, top, right)
+        pdf.set_auto_page_break(True, margin=bottom)
+        self._setup_fonts(pdf, theme)
         # fpdf2 supports one TOC per document, so only the first is rendered.
         self._numbering = Numbering(report)
         self._labels = labels_for(report)
@@ -184,6 +215,11 @@ class PdfRenderer:
         self._toc_targets: dict[int, tuple[int, int]] = {}  # id -> (link, page)
         self._footnotes: list[tuple[str, int]] = []  # (text, link)
         self._ref_links: dict[str, int] = {}  # label -> fpdf link id
+        self._item_links: dict[int, int] = {}  # id(figure/table) -> fpdf link id
+        self._listed = listed_kinds(report)
+        self._landscape = not page.is_portrait  # already sideways
+        self._turn_back = False  # a landscape section ended: what follows needs a page
+        self._footer_done = False
         pdf.add_page()
         from .. import __version__
 
@@ -199,33 +235,34 @@ class PdfRenderer:
         pdf.set_creator(f"reportsmith {__version__}")
         if report.cover is not None:
             self._cover(pdf, report)
-            pdf.add_page()
+            pdf.add_page(same=True)
         else:
             self._title_block(pdf, report)
         for child in report.children:
             self._element(pdf, child)
         if self._footnotes:
+            self._after_landscape(pdf)
             self._endnotes(pdf)
         return bytes(pdf.output())
 
     # -- setup -----------------------------------------------------------
 
-    def _setup_fonts(self, pdf) -> None:
+    def _setup_fonts(self, pdf, theme: Theme) -> None:
         # fontTools logs a benign warning per unsupported table when
         # subsetting system fonts (e.g. Arial's MERG table); silence it.
         logging.getLogger("fontTools.subset").setLevel(logging.ERROR)
         # Links in table cells (rendered from markdown) match body links.
         # fpdf2 < 2.8.6 needs a colour object here, not an (r, g, b) tuple;
         # set_text_color() builds one portably.
-        pdf.set_text_color(*_ACCENT)
+        pdf.set_text_color(*self._accent)
         pdf.MARKDOWN_LINK_COLOR = pdf.text_color
         pdf.set_text_color(*_TEXT)
-        body = _find_fonts(_BODY_FONT_CANDIDATES, self._fonts)
+        body = _find_fonts(_BODY_FONT_CANDIDATES, self._fonts, theme.font)
         if body:
             for style, path in zip(("", "B", "I", "BI"), body):
                 pdf.add_font("rsbody", style, path)
             self.body_family, self.unicode = "rsbody", True
-        mono = _find_fonts(_MONO_FONT_CANDIDATES, self._mono_fonts)
+        mono = _find_fonts(_MONO_FONT_CANDIDATES, self._mono_fonts, theme.mono_font)
         if mono:
             for style, path in zip(("", "B", "I", "BI"), mono):
                 pdf.add_font("rsmono", style, path)
@@ -239,14 +276,14 @@ class PdfRenderer:
 
     def _page_band(self, pdf, report: "Report", band, top: bool) -> None:
         """Draw a running header (top) or footer (bottom) on the current page."""
-        if band is None or (pdf.page_no() == 1 and (top or report.cover is not None)):
+        if band is None or (not top and self._footer_done) or (pdf.page_no() == 1 and (top or report.cover is not None)):
             # The first page has the title block instead of a header; a
             # cover page has neither header nor footer.
             return
         x, y_before = pdf.get_x(), pdf.get_y()
         pdf.set_font(self.body_family, "", 8.5)
         pdf.set_text_color(*_MUTED)
-        y = PAGE_MARGIN / 2 if top else pdf.h - PAGE_MARGIN + 6
+        y = pdf.t_margin / 2 if top else pdf.h - pdf.b_margin + min(6, pdf.b_margin / 3)
         for text, align in zip(band, "LCR"):
             if not text:
                 continue
@@ -264,7 +301,7 @@ class PdfRenderer:
             pdf.set_xy(x, y_before)
 
     def _title_block(self, pdf, report: "Report") -> None:
-        pdf.set_text_color(*_TEXT)
+        pdf.set_text_color(*self._heading_color)
         pdf.set_font(self.body_family, "B", 22)
         pdf.multi_cell(0, 10, self._t(report.title), new_x="LMARGIN", new_y="NEXT")
         if report.subtitle:
@@ -289,12 +326,8 @@ class PdfRenderer:
         pdf.set_y(pdf.t_margin + 10)
         if cover.logo is not None:
             logo = cover.logo
-            w = pdf.epw * (logo.width or 1)
             try:
-                if logo.kind == "path":
-                    source: object = str(logo.source)
-                else:
-                    source = io.BytesIO(logo.image_data("png")[0])
+                source, w = self._picture(logo, pdf.epw * (logo.width or 1), pdf.eph * 0.4)
                 pdf.image(source, x=pdf.l_margin + (pdf.epw - w) / 2, w=w)
             except Exception:
                 pdf.set_font(self.body_family, "I", 10)
@@ -308,7 +341,7 @@ class PdfRenderer:
             pdf.set_text_color(*_MUTED)
             pdf.multi_cell(0, 7, self._t(cover.organization), align="C", new_x="LMARGIN", new_y="NEXT")
         pdf.set_y(max(pdf.get_y() + 12, pdf.h * 0.36))
-        pdf.set_text_color(*_TEXT)
+        pdf.set_text_color(*self._heading_color)
         pdf.set_font(self.body_family, "B", 30)
         pdf.multi_cell(0, 13, self._t(report.title), align="C", new_x="LMARGIN", new_y="NEXT")
         if report.subtitle:
@@ -319,7 +352,7 @@ class PdfRenderer:
         meta = [x for x in (report.author, report.date) if x]
         if meta:
             pdf.ln(10)
-            pdf.set_draw_color(*_ACCENT)
+            pdf.set_draw_color(*self._accent)
             pdf.set_line_width(0.8)
             pdf.line(pdf.w / 2 - 15, pdf.get_y(), pdf.w / 2 + 15, pdf.get_y())
             pdf.set_line_width(0.2)
@@ -331,13 +364,43 @@ class PdfRenderer:
         if cover.note:
             pdf.set_font(self.body_family, "", 9)
             pdf.set_text_color(*_MUTED)
-            pdf.set_y(pdf.h - PAGE_MARGIN - 6)
+            pdf.set_y(pdf.h - pdf.b_margin - 6)
             pdf.cell(0, 5, self._t(cover.note), align="C")
         pdf.set_text_color(*_TEXT)
 
     # -- elements --------------------------------------------------------
 
+    def _start_landscape(self, pdf) -> None:
+        self._turn_back = False
+        if pdf.get_y() <= pdf.t_margin + 0.01 and pdf.page_no() > 1:
+            # On a page that is still empty (after a page break, the cover or
+            # the table of contents): put the landscape one in its place. The
+            # page before it already has its footer.
+            del pdf.pages[pdf.page]
+            pdf.page -= 1
+            self._footer_done = True
+        pdf.add_page(orientation="landscape")
+        self._footer_done = False
+
+    def _after_landscape(self, pdf) -> None:
+        if self._turn_back:
+            self._turn_back = False
+            pdf.add_page(orientation="portrait")
+
     def _element(self, pdf, el: Element) -> None:
+        if isinstance(el, Section) and el.landscape and not self._landscape:
+            self._start_landscape(pdf)
+            self._landscape = True
+            self._element(pdf, el)
+            self._landscape = False
+            self._turn_back = True
+            return
+        if isinstance(el, Raw) or (isinstance(el, CaptionList) and not self._numbering.captioned[el.kind]):
+            return
+        if self._turn_back:
+            self._after_landscape(pdf)
+            if isinstance(el, PageBreak):
+                return
         if isinstance(el, Section):
             self._keep_with_next(pdf)
             # PDF outline (bookmarks): top-level sections at outline level 0.
@@ -377,7 +440,7 @@ class PdfRenderer:
         elif isinstance(el, PageBreak):
             # Skip it at the very top of a page, to avoid a blank page.
             if pdf.get_y() > pdf.t_margin + 0.01:
-                pdf.add_page()
+                pdf.add_page(same=True)
         elif isinstance(el, ListElement):
             root = pdf.l_margin
             self._list_items(pdf, el, root, 0)
@@ -394,8 +457,8 @@ class PdfRenderer:
             pdf.set_draw_color(*_BORDER)
             pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
             pdf.ln(4)
-        elif isinstance(el, Raw):
-            pass  # format-specific passthrough has no meaning in PDF
+        elif isinstance(el, CaptionList):
+            self._caption_list(pdf, el)
         elif isinstance(el, Callout):
             self._callout(pdf, el)
         elif isinstance(el, TableOfContents):
@@ -439,7 +502,7 @@ class PdfRenderer:
     def _render_toc(self, pdf, outline) -> None:
         def make_room(h: float) -> None:
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
 
         assert self._toc is not None
         pdf.set_x(pdf.l_margin)  # fpdf2 restores only the y of the reserved space
@@ -462,7 +525,38 @@ class PdfRenderer:
             pdf.cell(_TOC_PAGE_W, _TOC_ROW_H, str(page or ""), align="R", link=link,
                      new_x="LMARGIN", new_y="NEXT")
         while pdf.page_no() < self._toc_start + self._toc_pages - 1:
-            pdf.add_page()
+            pdf.add_page(same=True)
+
+    def _caption_list(self, pdf, el: CaptionList) -> None:
+        def make_room(h: float) -> None:
+            if pdf.get_y() + h > pdf.page_break_trigger:
+                pdf.add_page(same=True)
+
+        title = caption_list_title(el, self._labels)
+        if title:
+            make_room(_TOC_TITLE_H + 2 + _TOC_ROW_H)
+            pdf.set_text_color(*_TEXT)
+            pdf.set_font(self.body_family, "B", _HEADING_SIZES[2])
+            pdf.cell(0, _TOC_TITLE_H, self._t(title), new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+        for item in self._numbering.captioned[el.kind]:
+            make_room(_TOC_ROW_H)
+            pdf.set_text_color(*_TEXT)
+            pdf.set_font(self.body_family, "", BODY_SIZE)
+            link = self._item_link(pdf, item)
+            name_w = pdf.epw - _TOC_PAGE_W
+            text = self._t(f"{self._numbering.caption_label(item)}: {item.caption}")
+            pdf.set_x(pdf.l_margin)
+            pdf.cell(name_w, _TOC_ROW_H, self._fit(pdf, text, name_w - 2), link=link)
+            page = self._caption_pages.get(id(item), "")
+            pdf.cell(_TOC_PAGE_W, _TOC_ROW_H, str(page), align="R", link=link,
+                     new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(4)
+
+    def _item_link(self, pdf, el: "Figure | Table") -> int:
+        if id(el) not in self._item_links:
+            self._item_links[id(el)] = pdf.add_link()
+        return self._item_links[id(el)]
 
     def _fit(self, pdf, text: str, width: float) -> str:
         """Truncate ``text`` with an ellipsis so it fits on one line."""
@@ -513,13 +607,13 @@ class PdfRenderer:
 
     def _keep_with_next(self, pdf) -> None:
         # Avoid a heading orphaned at the bottom of a page.
-        if pdf.get_y() > pdf.h - PAGE_MARGIN - 30:
-            pdf.add_page()
+        if pdf.get_y() > max(pdf.page_break_trigger - 30, pdf.t_margin + 0.01):
+            pdf.add_page(same=True)
 
     def _heading(self, pdf, parts: list[InlineContent], level: int) -> None:
         size = _HEADING_SIZES[level]
         pdf.ln(2.5)
-        self._write_parts(pdf, parts, size, base_style="B")
+        self._write_parts(pdf, parts, size, base_style="B", color=self._heading_color)
         pdf.ln(size * 0.55)
         pdf.ln(2)
 
@@ -555,7 +649,7 @@ class PdfRenderer:
             wrapped = pdf.multi_cell(0, line_h, plain, dry_run=True, output="LINES")
             height = line_h * len(wrapped)
             if pdf.get_y() + height > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             y = pdf.get_y()
             pdf.set_fill_color(*_CODE_BG)
             pdf.rect(pdf.l_margin, y, pdf.epw, height, style="F")
@@ -592,7 +686,7 @@ class PdfRenderer:
         box = 3.2
         for done, text in el.items:
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             # Boxes are drawn, not typed: ☐/☒ glyphs are missing from many fonts.
             x, y = root + 0.5, pdf.get_y() + (h - box) / 2
             pdf.set_draw_color(*_TEXT)
@@ -611,7 +705,7 @@ class PdfRenderer:
             pdf.ln(1.5)
 
     def _list_items(self, pdf, el: ListElement, root: float, depth: int) -> None:
-        counter = 0
+        counter = el.start - 1
         for item in el.items:
             if isinstance(item, ListElement):
                 self._list_items(pdf, item, root, depth + 1)
@@ -642,7 +736,7 @@ class PdfRenderer:
             if w > room:  # too wide: scale down to fit
                 w, h = room, h * room / w
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             self._mark_equation(pdf, el)
             top = pdf.get_y()
             pdf.image(io.BytesIO(data), x=pdf.l_margin + (pdf.epw - w) / 2, y=top, w=w, h=h)
@@ -651,7 +745,7 @@ class PdfRenderer:
             pdf.set_text_color(*_TEXT)
             h = 7
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             self._mark_equation(pdf, el)
             top = pdf.get_y()
             pdf.set_xy(pdf.l_margin + tag_w, top)
@@ -689,6 +783,8 @@ class PdfRenderer:
     def _mark_target(self, pdf, el: "Figure | Table") -> None:
         if el.label:
             pdf.set_link(self._ref_link(pdf, el.label), y=pdf.get_y(), page=pdf.page_no())
+        if kind_of(el) in self._listed and el.caption:
+            pdf.set_link(self._item_link(pdf, el), y=pdf.get_y(), page=pdf.page_no())
 
     def _caption(self, pdf, el: "Figure | Table", align: str = "L") -> None:
         pdf.ln(1)
@@ -696,17 +792,32 @@ class PdfRenderer:
         pdf.set_font(self.body_family, "I", 9)
         text = f"**{self._numbering.caption_label(el)}:** {self._md_escape(el.caption)}"
         pdf.multi_cell(0, 5, self._t(text), align=align, markdown=True, new_x="LMARGIN", new_y="NEXT")
+        self._caption_pages[id(el)] = pdf.page_no()
+
+    @staticmethod
+    def _picture(el: Figure, width: float, room: float) -> tuple[Union[str, io.BytesIO], float]:
+        """A figure's image for fpdf2, and the width to draw it at: ``width``,
+        or less when it would then be taller than ``room`` (as pictures
+        filling a landscape page often are)."""
+        data, fmt = el.image_data("png")
+        size = svg_size(data) if fmt == "svg" else image_size(data, fmt)
+        if size and all(size):
+            width = min(width, room * size[0] / size[1])
+        return (str(el.source) if el.kind == "path" else io.BytesIO(data)), width
 
     def _figure(self, pdf, el: Figure) -> None:
         self._mark_target(pdf, el)
-        w = pdf.epw * (el.width or 1)
-        x = pdf.l_margin + (pdf.epw - w) / 2
+        # Leave room for the caption on the same page.
+        room = pdf.eph - (12 if el.caption else 0)
         try:
-            if el.kind == "path":
-                source: object = str(el.source)
-            else:
-                source = io.BytesIO(el.image_data("png")[0])
-            pdf.image(source, x=x, w=w)
+            source, w = self._picture(el, pdf.epw * (el.width or 1), room)
+            page = pdf.page_no()
+            pdf.image(source, x=pdf.l_margin + (pdf.epw - w) / 2, w=w)
+            if pdf.page_no() != page:  # it didn't fit below the text before it
+                y = pdf.get_y()
+                pdf.set_y(pdf.t_margin)
+                self._mark_target(pdf, el)
+                pdf.set_y(y)
         except Exception:
             # Missing/unreadable file: render a placeholder, keep going.
             pdf.set_font(self.body_family, "I", 10)
@@ -742,6 +853,7 @@ class PdfRenderer:
         pdf.set_font(self.body_family, "", 10)
         pdf.set_text_color(*_TEXT)
         pdf.set_draw_color(*_BORDER)
+        pdf.set_fill_color(255, 255, 255)  # cells would keep a code block's shading
         from fpdf.enums import TableCellFillMode
         from fpdf.fonts import FontFace
 
@@ -754,6 +866,11 @@ class PdfRenderer:
             # every second body row, like the HTML output.
             options["cell_fill_color"] = _STRIPE
             options["cell_fill_mode"] = TableCellFillMode.EVEN_ROWS
+
+        if el.header_groups:
+            options["num_heading_rows"] = 2
+            if el.striped:
+                options["cell_fill_mode"] = TableCellFillMode.ROWS
 
         def face(style: CellStyle, footer: bool = False) -> Optional[FontFace]:
             if not (style or footer):
@@ -768,26 +885,37 @@ class PdfRenderer:
             )
 
         with pdf.table(**options) as table:
+            if el.header_groups:
+                groups = table.row()
+                for _, parts, colspan in el.header_groups:
+                    groups.cell(self._t(self._cell_text(pdf, parts, heading=True)), colspan=colspan,
+                                align="CENTER", style=FontFace(fill_color=_STRIPE) if el.striped else None)
             header = table.row()
             for parts in el.headers:
                 header.cell(self._t(self._cell_text(pdf, parts, heading=True)))
-            for i, row_parts in enumerate(el.rows):
+            for i in range(len(el.rows)):
                 row = table.row()
-                for j, parts in enumerate(row_parts):
-                    row.cell(self._t(self._cell_text(pdf, parts)), style=face(el.style_at(i, j)))
+                for j, parts, rowspan, colspan in el.row_cells(i):
+                    row.cell(self._t(self._cell_text(pdf, parts)), style=face(el.style_at(i, j)),
+                             align=el.align[j].upper(), rowspan=rowspan, colspan=colspan)
             if el.footer is not None:
                 row = table.row()
-                for j, parts in enumerate(el.footer):
+                for j, parts, colspan in el.footer_cells():
                     style = el.footer_styles.get(j, CellStyle())
                     # Bold comes from the cell style, so bold markers would toggle it off.
-                    row.cell(self._t(self._cell_text(pdf, parts, heading=True)), style=face(style, footer=True))
+                    row.cell(self._t(self._cell_text(pdf, parts, heading=True)), style=face(style, footer=True),
+                             align=el.align[j].upper(), colspan=colspan)
         if el.caption:
             self._caption(pdf, el)
         pdf.ln(2.5)
 
     def _image(self, pdf, el: Image) -> None:
         try:
-            pdf.image(el.src, w=pdf.epw)
+            if os.path.isfile(el.src):
+                source, width = self._picture(Figure(el.src), pdf.epw, pdf.eph)
+                pdf.image(source, w=width)
+            else:
+                pdf.image(el.src, w=pdf.epw)
         except Exception:
             # Missing/remote/unreadable file: render a placeholder, keep going.
             pdf.set_font(self.body_family, "I", 10)
@@ -806,60 +934,55 @@ class PdfRenderer:
     def _write_parts(
         self,
         pdf,
-        parts: list[InlineContent],
+        parts: Iterable[InlineContent],
         size: float,
         base_style: str = "",
         color: tuple = _TEXT,
+        link: Union[int, str] = "",
+        vpos: str = "LINE",
     ) -> None:
+        """Write inline content; nested spans add to the style, colour, link
+        and vertical position (``vpos``) of the spans around them."""
         h = size * 0.55
-        pdf.set_text_color(*color)
+
+        def nested(span: Inline, style: str = "", **changes) -> None:
+            options = {"color": color, "link": link, "vpos": vpos, **changes}
+            self._write_parts(pdf, span.content, size, self._merge(base_style, style), **options)
+
         for part in parts:
-            if isinstance(part, Inline):
-                text = self._t(part.text)
-                if part.style == "bold":
-                    pdf.set_font(self.body_family, self._merge(base_style, "B"), size)
-                    pdf.write(h, text)
-                elif part.style == "italic":
-                    pdf.set_font(self.body_family, self._merge(base_style, "I"), size)
-                    pdf.write(h, text)
-                elif part.style == "code":
-                    pdf.set_font(self.mono_family, base_style, size * 0.92)
-                    pdf.write(h, text)
-                elif part.style == "math":
-                    pdf.write(h, self._math_text(pdf, part.text, size, base_style))
-                elif part.style == "link":
-                    pdf.set_font(self.body_family, self._merge(base_style, "U"), size)
-                    pdf.set_text_color(*_ACCENT)
-                    pdf.write(h, text, link=part.href)
-                    pdf.set_text_color(*color)
-                elif part.style == "strike":
-                    pdf.set_font(self.body_family, self._merge(base_style, "S"), size)
-                    pdf.write(h, text)
-                elif part.style in ("sub", "sup"):
-                    pdf.set_font(self.body_family, base_style, size)
-                    pdf.char_vpos = part.style.upper()
-                    pdf.write(h, text)
-                    pdf.char_vpos = "LINE"
-                elif part.style == "ref":
-                    shown = self._numbering.ref_text(part.href, part.text)
-                    pdf.set_font(self.body_family, base_style, size)
-                    pdf.set_text_color(*_ACCENT)
-                    pdf.write(h, self._t(shown), link=self._ref_link(pdf, part.href))
-                    pdf.set_text_color(*color)
-                elif part.style == "footnote":
-                    n, link = self._add_footnote(pdf, part.text)
-                    pdf.set_font(self.body_family, base_style, size)
-                    pdf.set_text_color(*_ACCENT)
-                    pdf.char_vpos = "SUP"
-                    pdf.write(h, str(n), link=link)
-                    pdf.char_vpos = "LINE"
-                    pdf.set_text_color(*color)
-                else:
-                    pdf.set_font(self.body_family, base_style, size)
-                    pdf.write(h, text)
+            # Set again for each part, since a nested one changes them.
+            pdf.set_text_color(*color)
+            pdf.char_vpos = vpos
+            if not isinstance(part, Inline):
+                pdf.set_font(self.body_family, base_style, size)
+                pdf.write(h, self._t(str(part)), link=link)
+            elif part.style in ("bold", "italic", "strike"):
+                nested(part, {"bold": "B", "italic": "I", "strike": "S"}[part.style])
+            elif part.style == "link":
+                nested(part, "U", color=self._accent, link=part.href)
+            elif part.style in ("sub", "sup"):
+                nested(part, vpos=part.style.upper())
+            elif part.style == "code":
+                pdf.set_font(self.mono_family, base_style, size * 0.92)
+                pdf.write(h, self._t(part.text), link=link)
+            elif part.style == "math":
+                pdf.write(h, self._math_text(pdf, part.text, size, base_style), link=link)
+            elif part.style == "ref":
+                shown = self._numbering.ref_text(part.href, part.text)
+                pdf.set_font(self.body_family, base_style, size)
+                pdf.set_text_color(*self._accent)
+                pdf.write(h, self._t(shown), link=self._ref_link(pdf, part.href))
+            elif part.style == "footnote":
+                n, target = self._add_footnote(pdf, part.text)
+                pdf.set_font(self.body_family, base_style, size)
+                pdf.set_text_color(*self._accent)
+                pdf.char_vpos = "SUP"
+                pdf.write(h, str(n), link=target)
             else:
                 pdf.set_font(self.body_family, base_style, size)
-                pdf.write(h, self._t(str(part)))
+                pdf.write(h, self._t(part.text), link=link)
+        pdf.set_text_color(*color)
+        pdf.char_vpos = "LINE"
 
     @staticmethod
     def _merge(base: str, extra: str) -> str:
@@ -869,7 +992,7 @@ class PdfRenderer:
     def _plain(parts: list[InlineContent]) -> str:
         return plain_text(parts)
 
-    def _cell_text(self, pdf, parts: list[InlineContent], heading: bool = False) -> str:
+    def _cell_text(self, pdf, parts: Iterable[InlineContent], heading: bool = False) -> str:
         """Table cell content in fpdf2's markdown, which tables render with
         mixed styles: bold, italic, strikethrough and links. All text is
         escaped, so user text is never read as markup. Code spans and
@@ -882,17 +1005,19 @@ class PdfRenderer:
                 out.append(self._md_escape(str(p)))
             elif heading and p.style == "bold":
                 # Header cells are already bold; a marker would toggle it off.
-                out.append(self._md_escape(p.text))
+                out.append(self._cell_text(pdf, p.content, heading))
             elif p.style in _CELL_MARKERS:
                 marker = _CELL_MARKERS[p.style]
-                out.append(f"{marker}{self._md_escape(p.text)}{marker}")
-            elif p.style == "link" and _LINKABLE.fullmatch(p.text) and "(" not in p.href and ")" not in p.href:
-                # Link text is taken literally by fpdf2, so it isn't escaped.
-                out.append(f"[{p.text}]({p.href})")
+                inner = self._cell_text(pdf, p.content, heading)
+                out.append(f"{marker}{inner}{marker}" if inner else "")
+            elif p.style == "link":
+                out.append(self._cell_link(pdf, p, heading))
             elif p.style == "footnote":
                 n, _ = self._add_footnote(pdf, p.text)
                 marker = str(n).translate(_SUPERSCRIPT)
                 out.append(marker if self._has_glyphs(pdf, marker) else f"[{n}]")
+            elif p.children:
+                out.append(self._cell_text(pdf, p.children, heading))
             elif p.style in ("sub", "sup") and p.text.isdigit():
                 # Digits have Unicode sub/superscript forms (CO₂, m²), but
                 # not every font has them (Arial lacks subscripts).
@@ -905,6 +1030,21 @@ class PdfRenderer:
             else:
                 out.append(self._md_escape(p.text))
         return "".join(out)
+
+    def _cell_link(self, pdf, span: Inline, heading: bool) -> str:
+        """A link in a table cell. fpdf2 takes link text literally, so a style
+        around the whole text goes outside the link and others are dropped."""
+        before = after = ""
+        content = span.content
+        while len(content) == 1 and isinstance(content[0], Inline) and content[0].style in _CELL_MARKERS:
+            style = content[0].style
+            if not (heading and style == "bold"):
+                before, after = before + _CELL_MARKERS[style], _CELL_MARKERS[style] + after
+            content = content[0].content
+        text = plain_text(content)
+        if _LINKABLE.fullmatch(text) and "(" not in span.href and ")" not in span.href:
+            return f"{before}[{text}]({span.href}){after}"  # not escaped: read literally
+        return self._cell_text(pdf, span.content, heading)
 
     def _has_glyphs(self, pdf, text: str) -> bool:
         if not self.unicode:

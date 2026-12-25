@@ -15,14 +15,16 @@ import re
 import struct
 import zipfile
 import zlib
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, Iterable, Iterator, Optional, Sequence
 from xml.sax.saxutils import escape as _xml_escape
 
 from ..colors import to_hex
 from ..elements import (
     Callout,
+    CaptionList,
     CellStyle,
     CodeBlock,
+    Container,
     DefinitionList,
     Element,
     Equation,
@@ -42,21 +44,23 @@ from ..elements import (
 )
 from ..omml import M_NS, tex_to_omml
 from ..highlight import pdf_tokens, require_pygments
-from ..inline import Inline, InlineContent
-from ..labels import callout_title, labels_for, toc_title
-from ..numbering import Numbering, iter_elements
-from ..page import segments
+from ..inline import Inline, InlineContent, iter_spans
+from ..labels import callout_title, caption_list_title, labels_for, toc_title
+from ..numbering import Numbering, iter_elements, kind_of, listed_kinds
+from ..page import Page, segments
 from ..toc import collect_entries, find_tocs, plain_text
 
 if TYPE_CHECKING:
     from ..report import Report
 
-# Page geometry (A4), in twentieths of a point ("twips").
+# Default page geometry (A4), in twentieths of a point ("twips"); a report's
+# own page setup is worked out in render().
 PAGE_W, PAGE_H = 11906, 16838
 MARGIN = 1134  # 2 cm
 TEXT_W = PAGE_W - 2 * MARGIN
 EMU_PER_TWIP = 635
 TEXT_W_EMU = TEXT_W * EMU_PER_TWIP
+_BAND_OFFSET = 567  # header/footer distance from the paper's edge: 1 cm
 
 _TEXT = "1F2937"
 _MUTED = "6B7280"
@@ -199,13 +203,31 @@ class DocxRenderer:
         self._media: list[tuple[str, bytes]] = []  # (file name, data)
         self._footnotes: list[str] = []
         self._header_footer_parts: list[tuple[str, str]] = []  # (file name, xml)
-        self._lists: list[bool] = []  # one entry per list instance: ordered?
+        self._lists: list[tuple[bool, int]] = []  # per list instance: ordered?, first number
+        self._set_page(report.page)
+        self._bands: dict[tuple[str, int], str] = {}  # (kind, text width) -> relationship id
+        self._landscape = not report.page.is_portrait  # already sideways
+        # Whether the current Word section has any content yet, and the end of
+        # a landscape one, held back until something follows it.
+        self._started = report.cover is None
+        self._title_page_done = False
+        self._section_end = ""
+        theme = report.theme
+        self._accent = to_hex(theme.accent)[1:].upper() if theme.accent else _ACCENT
+        self._heading_color = to_hex(theme.heading_color)[1:].upper() if theme.heading_color else _TEXT
+        self._body_font = _esc(theme.font or _BODY_FONT, True)
+        self._mono_font = _esc(theme.mono_font or _MONO_FONT, True)
         self._bookmark_id = 0
         self._drawing_id = 0
-        self._has_toc = any(find_tocs(report))
+        self._listed = listed_kinds(report)
+        self._has_toc = any(find_tocs(report)) or bool(self._listed)
         # Bookmarks: every heading (TOC links) and every labelled target (refs).
         self._heading_marks: dict[int, str] = {}
         self._label_marks: dict[str, str] = {}
+        self._caption_marks = {  # figures and tables in a list of them
+            id(el): f"_Toc9{i:05d}"
+            for i, el in enumerate((el for kind in sorted(self._listed) for el in self._numbering.captioned[kind]), 1)
+        }
         n = 0
         for el in iter_elements(report):
             if isinstance(el, (Section, Heading)):
@@ -224,8 +246,10 @@ class DocxRenderer:
             body.append(self._cover(report))
         else:
             body.append(self._title_block(report))
-        for child in report.children:
-            body.append(self._element(child))
+        body.extend(self._children(report))
+        if self._section_end:
+            # The report ends sideways, so its last section is landscape.
+            self._set_page(report.page.turned)
         body.append(self._final_section(report))
         document = (
             f"{_XML_HEAD}<w:document {_NS}><w:body>{''.join(body)}</w:body></w:document>"
@@ -253,6 +277,28 @@ class DocxRenderer:
                 add(f"word/media/{name}", data)
             add("word/_rels/document.xml.rels", self._document_rels())
         return out.getvalue()
+
+    def _set_page(self, page: Page) -> None:
+        """Page size, margins and the text area, in twips."""
+
+        def twips(mm: float) -> int:
+            return round(mm * 1440 / 25.4)
+
+        self._page_w, self._page_h = twips(page.width), twips(page.height)
+        self._margins = tuple(twips(m) for m in page.box(20))  # top, right, bottom, left
+        top, right, bottom, left = self._margins
+        self._text_w = self._page_w - left - right
+        self._text_w_emu = self._text_w * EMU_PER_TWIP
+        # Room for a picture with its caption on one page.
+        self._picture_h_emu = round((self._page_h - top - bottom) * 0.88) * EMU_PER_TWIP
+
+    def _picture_size(self, cx: int, ratio: float) -> tuple[int, int]:
+        """A picture's (width, height) in EMU, for its width and its height /
+        width ratio, scaled down when it would be taller than the page."""
+        cy = round(cx * ratio)
+        if cy > self._picture_h_emu:
+            return max(1, round(self._picture_h_emu / ratio)), self._picture_h_emu
+        return cx, cy
 
     def _rel(self, rel_type: str, target: str, external: bool = False) -> str:
         rid = f"rId{len(self._rels) + 1}"
@@ -373,7 +419,7 @@ class DocxRenderer:
                     + f'<w:spacing w:before="{360 if n == 1 else 240}" w:after="120"/>'
                     + f'<w:outlineLvl w:val="{n - 1}"/>'
                 ),
-                rpr=f'<w:b/><w:color w:val="{_TEXT}"/><w:sz w:val="{sizes[n]}"/>',
+                rpr=f'<w:b/><w:color w:val="{self._heading_color}"/><w:sz w:val="{sizes[n]}"/>',
             )
             for n in range(1, 7)
         )
@@ -381,10 +427,12 @@ class DocxRenderer:
             para(f"TOC{n}", f"toc {n}", ppr=f'<w:spacing w:after="60"/><w:ind w:left="{(n - 1) * 240}"/>')
             for n in range(1, 7)
         )
+        if self._listed:
+            tocs += para("TableofFigures", "table of figures", ppr='<w:spacing w:after="60"/>')
         return (
             f"{_XML_HEAD}<w:styles {_NS}>"
             "<w:docDefaults><w:rPrDefault><w:rPr>"
-            f'<w:rFonts w:ascii="{_BODY_FONT}" w:hAnsi="{_BODY_FONT}" w:eastAsia="{_BODY_FONT}" w:cs="{_BODY_FONT}"/>'
+            f'<w:rFonts w:ascii="{self._body_font}" w:hAnsi="{self._body_font}" w:eastAsia="{self._body_font}" w:cs="{self._body_font}"/>'
             f'<w:color w:val="{_TEXT}"/><w:sz w:val="22"/><w:szCs w:val="22"/>'
             f'<w:lang w:val="{lang}"/>'
             "</w:rPr></w:rPrDefault>"
@@ -392,7 +440,7 @@ class DocxRenderer:
             "</w:docDefaults>"
             '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>'
             + para("Title", "Title", ppr='<w:spacing w:after="60"/>',
-                   rpr=f'<w:b/><w:color w:val="{_TEXT}"/><w:sz w:val="44"/>')
+                   rpr=f'<w:b/><w:color w:val="{self._heading_color}"/><w:sz w:val="44"/>')
             + para("Subtitle", "Subtitle", ppr='<w:spacing w:after="60"/>',
                    rpr=f'<w:i/><w:color w:val="{_MUTED}"/><w:sz w:val="26"/>')
             + headings
@@ -405,7 +453,7 @@ class DocxRenderer:
             + para("Code", "Code",
                    ppr=(f'<w:shd w:val="clear" w:color="auto" w:fill="{_CODE_BG}"/>'
                         '<w:spacing w:after="160" w:line="240" w:lineRule="auto"/>'),
-                   rpr=f'<w:rFonts w:ascii="{_MONO_FONT}" w:hAnsi="{_MONO_FONT}" w:cs="{_MONO_FONT}"/><w:sz w:val="19"/>')
+                   rpr=f'<w:rFonts w:ascii="{self._mono_font}" w:hAnsi="{self._mono_font}" w:cs="{self._mono_font}"/><w:sz w:val="19"/>')
             + para("ListParagraph", "List Paragraph", ppr='<w:spacing w:after="60"/><w:contextualSpacing/>')
             + para("TOCHeading", "TOC Heading", ppr='<w:keepNext/><w:spacing w:before="240" w:after="120"/>',
                    rpr='<w:b/><w:sz w:val="28"/>')
@@ -415,14 +463,14 @@ class DocxRenderer:
             + '<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/>'
             '<w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>'
             + '<w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/>'
-            f'<w:rPr><w:color w:val="{_ACCENT}"/><w:u w:val="single"/></w:rPr></w:style>'
+            f'<w:rPr><w:color w:val="{self._accent}"/><w:u w:val="single"/></w:rPr></w:style>'
             + "</w:styles>"
         )
 
     def _numbering_part(self) -> str:
         abstracts, nums = [], []
         bullets = ["•", "◦", "▪"]
-        for n, ordered in enumerate(self._lists):
+        for n, (ordered, start) in enumerate(self._lists):
             levels = []
             for lvl in range(9):
                 if ordered:
@@ -430,7 +478,7 @@ class DocxRenderer:
                 else:
                     fmt, text = "bullet", bullets[lvl % 3]
                 levels.append(
-                    f'<w:lvl w:ilvl="{lvl}"><w:start w:val="1"/><w:numFmt w:val="{fmt}"/>'
+                    f'<w:lvl w:ilvl="{lvl}"><w:start w:val="{start}"/><w:numFmt w:val="{fmt}"/>'
                     f'<w:lvlText w:val="{text}"/><w:lvlJc w:val="left"/>'
                     f'<w:pPr><w:ind w:left="{360 * (lvl + 2)}" w:hanging="360"/></w:pPr></w:lvl>'
                 )
@@ -474,8 +522,8 @@ class DocxRenderer:
                 else:
                     runs.append(self._run(value, self._band_rpr()))
         tabs = (
-            f'<w:tabs><w:tab w:val="center" w:pos="{TEXT_W // 2}"/>'
-            f'<w:tab w:val="right" w:pos="{TEXT_W}"/></w:tabs>'
+            f'<w:tabs><w:tab w:val="center" w:pos="{self._text_w // 2}"/>'
+            f'<w:tab w:val="right" w:pos="{self._text_w}"/></w:tabs>'
         )
         return f'<w:p><w:pPr>{tabs}<w:spacing w:after="0"/></w:pPr>{"".join(runs)}</w:p>'
 
@@ -494,26 +542,37 @@ class DocxRenderer:
         return self._rel(f"{_REL}/{kind}", name)
 
     def _sect_pr(self, refs: str = "", extra: str = "", first_page: bool = False) -> str:
+        top, right, bottom, left = self._margins
+        orient = ' w:orient="landscape"' if self._page_w > self._page_h else ""
         return (
             f"<w:sectPr>{refs}"
-            f'<w:pgSz w:w="{PAGE_W}" w:h="{PAGE_H}"/>'
-            f'<w:pgMar w:top="{MARGIN}" w:right="{MARGIN}" w:bottom="{MARGIN}" w:left="{MARGIN}" '
-            'w:header="567" w:footer="567" w:gutter="0"/>'
+            f'<w:pgSz w:w="{self._page_w}" w:h="{self._page_h}"{orient}/>'
+            f'<w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}" '
+            f'w:header="{min(_BAND_OFFSET, top // 2)}" w:footer="{min(_BAND_OFFSET, bottom // 2)}" w:gutter="0"/>'
             f"{extra}{'<w:titlePg/>' if first_page else ''}</w:sectPr>"
         )
 
     def _final_section(self, report: "Report") -> str:
-        """The body's section properties: running header and footer. Without
-        a cover, the first page (with the title block) has no header."""
+        """The properties of the body (or of its next part, when some of it is
+        landscape): running header and footer. Without a cover, the first
+        page (with the title block) has no header."""
+        def band(kind: str, content) -> str:
+            # Their tab stops depend on the width of the page.
+            key = (kind, self._text_w)
+            if key not in self._bands:
+                self._bands[key] = self._band_part(kind, content)
+            return self._bands[key]
+
         refs = []
         if report.header is not None:
-            refs.append(f'<w:headerReference w:type="default" r:id="{self._band_part("header", report.header)}"/>')
+            refs.append(f'<w:headerReference w:type="default" r:id="{band("header", report.header)}"/>')
         if report.footer is not None:
-            refs.append(f'<w:footerReference w:type="default" r:id="{self._band_part("footer", report.footer)}"/>')
+            refs.append(f'<w:footerReference w:type="default" r:id="{band("footer", report.footer)}"/>')
         elif report.cover is not None and report.cover.note:
             # Without its own footer, the body would inherit the cover's note.
-            refs.append(f'<w:footerReference w:type="default" r:id="{self._band_part("footer", None)}"/>')
-        first_page = report.header is not None and report.cover is None
+            refs.append(f'<w:footerReference w:type="default" r:id="{band("footer", None)}"/>')
+        first_page = report.header is not None and report.cover is None and not self._title_page_done
+        self._title_page_done = True
         if first_page:
             refs.append(f'<w:headerReference w:type="first" r:id="{self._band_part("header", None)}"/>')
             if report.footer is not None:
@@ -566,9 +625,9 @@ class DocxRenderer:
                                   style="Subtitle", ppr=center))
         meta = [x for x in (report.author, report.date) if x]
         if meta:
-            rule = f'<w:pBdr><w:bottom w:val="single" w:sz="12" w:space="1" w:color="{_ACCENT}"/></w:pBdr>'
+            rule = f'<w:pBdr><w:bottom w:val="single" w:sz="12" w:space="1" w:color="{self._accent}"/></w:pBdr>'
             out.append(self._para("", ppr=rule + '<w:spacing w:before="240" w:after="360"/>'
-                                  f'<w:ind w:left="{TEXT_W // 2 - 850}" w:right="{TEXT_W // 2 - 850}"/>'))
+                                  f'<w:ind w:left="{self._text_w // 2 - 850}" w:right="{self._text_w // 2 - 850}"/>'))
             runs = []
             for i, value in enumerate(meta):
                 if i:
@@ -588,11 +647,56 @@ class DocxRenderer:
 
     # -- block elements -----------------------------------------------------
 
+    def _children(self, container: Container) -> Iterator[str]:
+        children = container.children
+        for child, following in zip(children, [*children[1:], None]):
+            if (isinstance(child, PageBreak) and isinstance(following, Section)
+                    and following.landscape and not self._landscape):
+                continue  # the landscape section starts a page anyway
+            yield self._element(child)
+
     def _element(self, el: Element) -> str:
         if isinstance(el, Section):
-            out = [self._heading(el, el.title_parts, el._level - 1, getattr(el, "label", ""))]
-            out.extend(self._element(child) for child in el.children)
-            return "".join(out)
+            return self._section(el)
+        section_end, self._section_end = self._section_end, ""
+        out = "" if section_end and isinstance(el, PageBreak) else self._block(el)
+        if not out:
+            self._section_end = section_end
+            return ""
+        self._started = True
+        return section_end + out
+
+    def _section(self, el: Section) -> str:
+        out = []
+        turn = el.landscape and not self._landscape
+        if turn:
+            # Landscape pages are a Word section, so end the one before.
+            if self._section_end:
+                out.append(self._section_end)
+                self._section_end = ""
+            elif self._started:
+                out.append(self._section_break())
+            self._landscape = True
+            self._set_page(self._report.page.turned)
+        section_end, self._section_end = self._section_end, ""
+        out.append(section_end + self._heading(el, el.title_parts, el._level - 1, el.label))
+        self._started = True
+        out.extend(self._children(el))
+        if turn:
+            self._section_end = self._section_break()
+            self._landscape = False
+            self._set_page(self._report.page)
+        return "".join(out)
+
+    def _section_break(self) -> str:
+        """End the current Word section, in a paragraph too small to need a
+        page of its own."""
+        return (
+            '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>'
+            f'<w:rPr><w:sz w:val="2"/></w:rPr>{self._final_section(self._report)}</w:pPr></w:p>'
+        )
+
+    def _block(self, el: Element) -> str:
         if isinstance(el, Heading):
             return self._heading(el, el.parts, el.level - 1)
         if isinstance(el, Paragraph):
@@ -633,6 +737,8 @@ class DocxRenderer:
             return ""  # format-specific passthrough has no Word variant
         if isinstance(el, TableOfContents):
             return self._toc(el)
+        if isinstance(el, CaptionList):
+            return self._caption_list(el)
         if isinstance(el, Callout):
             return self._callout(el)
         raise TypeError(f"Cannot render element of type {type(el).__name__}")
@@ -667,7 +773,7 @@ class DocxRenderer:
         return self._para("".join(out), style="Code")
 
     def _list(self, el: ListElement, depth: int) -> str:
-        self._lists.append(el.ordered)
+        self._lists.append((el.ordered, el.start if el.ordered else 1))
         num_id = len(self._lists)
         out = []
         for item in el.items:
@@ -679,17 +785,30 @@ class DocxRenderer:
         return "".join(out)
 
     def _caption(self, el: "Figure | Table", align: str = "left") -> str:
-        label = self._numbering.caption_label(el)
-        runs = self._run(f"{label}: ", "<w:b/>") + self._run(el.caption)
-        if el.label:
-            runs = self._bookmarked(runs, [self._label_marks[el.label]])
+        kind = kind_of(el)
+        if kind in self._listed:
+            # Word builds a list of figures or tables from numbers in fields.
+            number = self._run(str(self._numbering.number(el)), "<w:b/>")
+            runs = (
+                self._run(f"{self._numbering.kind_name(kind)} ", "<w:b/>")
+                + f'<w:fldSimple w:instr=" SEQ {kind.title()} \\* ARABIC ">{number}</w:fldSimple>'
+                + self._run(": ", "<w:b/>")
+            )
+        else:
+            runs = self._run(f"{self._numbering.caption_label(el)}: ", "<w:b/>")
+        runs += self._run(el.caption)
+        marks = [self._label_marks[el.label]] if el.label else []
+        if kind in self._listed:
+            marks.append(self._caption_marks[id(el)])
+        if marks:
+            runs = self._bookmarked(runs, marks)
         jc = f'<w:jc w:val="{align}"/>' if align != "left" else ""
         return self._para(runs, style="Caption", ppr=jc)
 
     def _table(self, el: Table) -> str:
         columns = len(el.headers)
         fractions = el.widths or [1 / columns] * columns
-        grid = "".join(f'<w:gridCol w:w="{round(TEXT_W * f)}"/>' for f in fractions)
+        grid = "".join(f'<w:gridCol w:w="{round(self._text_w * f)}"/>' for f in fractions)
         border = f'w:val="single" w:sz="4" w:space="0" w:color="{_BORDER}"'
         tbl_pr = (
             '<w:tblPr><w:tblW w:w="5000" w:type="pct"/>'
@@ -703,40 +822,64 @@ class DocxRenderer:
         )
 
         def cell(parts, column: int, style: CellStyle, fill: Optional[str] = None,
-                 bold: bool = False, top_border: bool = False) -> str:
+                 bold: bool = False, top_border: bool = False, colspan: int = 1,
+                 merge: str = "", align: str = "") -> str:
             rpr = "<w:b/>" if bold or style.bold else ""
             if style.color:
                 rpr += f'<w:color w:val="{to_hex(style.color)[1:].upper()}"/>'
             if style.background:
                 fill = to_hex(style.background, True)[1:].upper()
-            tc_pr = f'<w:tcW w:w="{round(TEXT_W * fractions[column])}" w:type="dxa"/>'
+            width = sum(fractions[column:column + colspan])
+            tc_pr = f'<w:tcW w:w="{round(self._text_w * width)}" w:type="dxa"/>'
+            if colspan > 1:
+                tc_pr += f'<w:gridSpan w:val="{colspan}"/>'
+            if merge:  # with the cells below: "restart" in the first row, then "continue"
+                tc_pr += f'<w:vMerge w:val="{merge}"/>'
             if top_border:
                 tc_pr += f'<w:tcBorders><w:top w:val="single" w:sz="12" w:space="0" w:color="{_MUTED}"/></w:tcBorders>'
             if fill:
                 tc_pr += f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>'
-            align = {"left": "left", "center": "center", "right": "right"}[el.align[column]]
+            if merge:
+                tc_pr += '<w:vAlign w:val="center"/>'
+            align = align or el.align[column]
             jc = f'<w:jc w:val="{align}"/>' if align != "left" else ""
             p = self._para(self._inline(parts, rpr), ppr=f'<w:spacing w:after="0"/>{jc}')
             return f"<w:tc><w:tcPr>{tc_pr}</w:tcPr>{p}</w:tc>"
 
-        rows = [
-            '<w:tr><w:trPr><w:tblHeader/></w:trPr>'
+        def body_row(i: int) -> str:
+            cells, j = [], 0
+            while j < columns:
+                top, first = el.merged.get((i, j), (i, j))
+                rowspan, colspan = el.spans.get((top, first), (1, 1))
+                # The whole cell takes the shading of its first row.
+                fill = _STRIPE if el.striped and top % 2 == 1 else None
+                merge = "" if rowspan == 1 else "restart" if i == top else "continue"
+                parts = el.rows[top][first] if i == top else []
+                cells.append(cell(parts, first, el.style_at(top, first), fill=fill, colspan=colspan, merge=merge))
+                j = first + colspan
+            return "".join(cells)
+
+        header = "<w:tr><w:trPr><w:tblHeader/></w:trPr>"
+        rows = []
+        if el.header_groups:
+            rows.append(header + "".join(
+                cell(parts, j, CellStyle(), fill=_CODE_BG, bold=True, colspan=colspan, align="center")
+                for j, parts, colspan in el.header_groups
+            ) + "</w:tr>")
+        rows.append(
+            header
             + "".join(cell(h, j, CellStyle(), fill=_CODE_BG, bold=True) for j, h in enumerate(el.headers))
             + "</w:tr>"
-        ]
-        for i, row in enumerate(el.rows):
-            fill = _STRIPE if el.striped and i % 2 == 1 else None
-            rows.append(
-                "<w:tr><w:trPr><w:cantSplit/></w:trPr>"
-                + "".join(cell(parts, j, el.style_at(i, j), fill=fill) for j, parts in enumerate(row))
-                + "</w:tr>"
-            )
+        )
+        rows.extend(
+            f"<w:tr><w:trPr><w:cantSplit/></w:trPr>{body_row(i)}</w:tr>" for i in range(len(el.rows))
+        )
         if el.footer is not None:
             rows.append(
                 "<w:tr><w:trPr><w:cantSplit/></w:trPr>"
                 + "".join(
-                    cell(parts, j, el.footer_styles.get(j, CellStyle()), bold=True, top_border=True)
-                    for j, parts in enumerate(el.footer)
+                    cell(parts, j, el.footer_styles.get(j, CellStyle()), bold=True, top_border=True, colspan=colspan)
+                    for j, parts, colspan in el.footer_cells()
                 )
                 + "</w:tr>"
             )
@@ -763,8 +906,8 @@ class DocxRenderer:
             data, fmt = b"", ""
         if fmt == "svg":
             width, height = svg_size(data)
-            cx = round(TEXT_W_EMU * el.width) if el.width else min(round(width * 9525), TEXT_W_EMU)
-            cy = round(cx * height / width)
+            cx = round(self._text_w_emu * el.width) if el.width else min(round(width * 9525), self._text_w_emu)
+            cx, cy = self._picture_size(cx, height / width)
             return self._drawing(placeholder_png(width, height), "png", cx, cy, el.alt, svg=data)
         size = image_size(data, fmt) if fmt in ("png", "jpeg", "gif") else None
         if size is None or not all(size):
@@ -774,10 +917,10 @@ class DocxRenderer:
             return self._run(text, f'<w:i/><w:color w:val="{_MUTED}"/>')
         dpi = el.dpi if el.kind == "plot" else 96
         if el.width:
-            cx = round(TEXT_W_EMU * el.width)
+            cx = round(self._text_w_emu * el.width)
         else:
-            cx = min(round(size[0] * 914400 / dpi), TEXT_W_EMU)
-        cy = round(cx * size[1] / size[0])
+            cx = min(round(size[0] * 914400 / dpi), self._text_w_emu)
+        cx, cy = self._picture_size(cx, size[1] / size[0])
         svg = None
         if el.kind == "plot":
             try:
@@ -845,7 +988,7 @@ class DocxRenderer:
         spacing = '<w:spacing w:before="120" w:after="200"/>'
         if not number:
             return self._para(math, ppr=spacing)
-        side, middle = TEXT_W // 10, TEXT_W - 2 * (TEXT_W // 10)
+        side, middle = self._text_w // 10, self._text_w - 2 * (self._text_w // 10)
         none = 'w:val="nil"'
         tbl_pr = (
             '<w:tblPr><w:tblW w:w="5000" w:type="pct"/>'
@@ -892,6 +1035,27 @@ class DocxRenderer:
             out.append(self._para(runs, style=f"TOC{min(entry.depth, 6)}"))
         return "".join(out)
 
+    def _caption_list(self, el: CaptionList) -> str:
+        """Word's own field for it, filled like :meth:`_toc`."""
+        items = self._numbering.captioned[el.kind]
+        if not items:
+            return ""
+        title = caption_list_title(el, self._labels)
+        out = [self._para(self._run(title), style="TOCHeading")] if title else []
+        for i, item in enumerate(items):
+            text = f"{self._numbering.caption_label(item)}: {item.caption}"
+            runs = self._hyperlink(self._run(text), anchor=self._caption_marks[id(item)])
+            if i == 0:
+                runs = (
+                    '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                    f'<w:r><w:instrText xml:space="preserve"> TOC \\h \\z \\c "{el.kind.title()}" </w:instrText></w:r>'
+                    '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+                ) + runs
+            if i == len(items) - 1:
+                runs += '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+            out.append(self._para(runs, style="TableofFigures"))
+        return "".join(out)
+
     def _callout(self, el: Callout) -> str:
         """A one-cell table with a coloured left bar and a pale background."""
         color = _CALLOUT_COLORS[el.kind]
@@ -909,11 +1073,11 @@ class DocxRenderer:
             '<w:bottom w:w="40" w:type="dxa"/><w:right w:w="200" w:type="dxa"/></w:tblCellMar></w:tblPr>'
         )
         cell = (
-            f'<w:tc><w:tcPr><w:tcW w:w="{TEXT_W}" w:type="dxa"/>'
+            f'<w:tc><w:tcPr><w:tcW w:w="{self._text_w}" w:type="dxa"/>'
             f'<w:shd w:val="clear" w:color="auto" w:fill="{_tint(color)}"/></w:tcPr>{title}{body}</w:tc>'
         )
         return (
-            f'<w:tbl>{tbl_pr}<w:tblGrid><w:gridCol w:w="{TEXT_W}"/></w:tblGrid><w:tr>{cell}</w:tr></w:tbl>'
+            f'<w:tbl>{tbl_pr}<w:tblGrid><w:gridCol w:w="{self._text_w}"/></w:tblGrid><w:tr>{cell}</w:tr></w:tbl>'
             + self._para("", ppr='<w:spacing w:after="120"/>')
         )
 
@@ -923,10 +1087,7 @@ class DocxRenderer:
         out = self._inline_runs(parts, base_rpr)
         # Word shows a paragraph holding nothing but math as a centred display
         # equation; an invisible character keeps such math inline.
-        if parts and all(
-            (isinstance(p, Inline) and p.style == "math") or (isinstance(p, str) and not p.strip())
-            for p in parts
-        ):
+        if any(s.style == "math" for s in iter_spans(parts)) and _only_math(parts):
             out += self._run("\u200b")
         return out
 
@@ -937,23 +1098,25 @@ class DocxRenderer:
                 out.append(self._run(str(part), base_rpr))
                 continue
             style = part.style
+            content = list(part.content)
             if style == "bold":
-                out.append(self._run(part.text, base_rpr + "<w:b/>"))
+                out.append(self._inline_runs(content, base_rpr + "<w:b/>"))
             elif style == "italic":
-                out.append(self._run(part.text, base_rpr + "<w:i/>"))
+                out.append(self._inline_runs(content, base_rpr + "<w:i/>"))
             elif style == "code":
                 out.append(self._run(
                     part.text,
-                    f'<w:rFonts w:ascii="{_MONO_FONT}" w:hAnsi="{_MONO_FONT}" w:cs="{_MONO_FONT}"/>'
+                    f'<w:rFonts w:ascii="{self._mono_font}" w:hAnsi="{self._mono_font}" w:cs="{self._mono_font}"/>'
                     + base_rpr + f'<w:sz w:val="20"/><w:shd w:val="clear" w:color="auto" w:fill="{_CODE_BG}"/>',
                 ))
             elif style == "link":
-                out.append(self._hyperlink(self._run(part.text, '<w:rStyle w:val="Hyperlink"/>' + base_rpr), part.href))
+                runs = self._inline_runs(content, '<w:rStyle w:val="Hyperlink"/>' + base_rpr)
+                out.append(self._hyperlink(runs, part.href))
             elif style == "strike":
-                out.append(self._run(part.text, base_rpr + "<w:strike/>"))
+                out.append(self._inline_runs(content, base_rpr + "<w:strike/>"))
             elif style in ("sub", "sup"):
                 align = "subscript" if style == "sub" else "superscript"
-                out.append(self._run(part.text, base_rpr + f'<w:vertAlign w:val="{align}"/>'))
+                out.append(self._inline_runs(content, base_rpr + f'<w:vertAlign w:val="{align}"/>'))
             elif style == "math":
                 out.append(tex_to_omml(part.text))  # an editable inline equation
             elif style == "ref":
@@ -1002,6 +1165,15 @@ class DocxRenderer:
                 if chunk:
                     pieces.append(f'<w:t xml:space="preserve">{_esc(chunk)}</w:t>')
         return self._run_xml("".join(pieces), rpr)
+
+
+def _only_math(parts: Iterable[InlineContent]) -> bool:
+    """Whether inline content is nothing but math (and spaces)."""
+    return all(
+        p.style == "math" or (bool(p.children) and _only_math(p.children))
+        if isinstance(p, Inline) else not str(p).strip()
+        for p in parts
+    )
 
 
 # Run properties must appear in schema order, but are built up piecemeal.

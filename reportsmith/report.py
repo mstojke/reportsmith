@@ -9,7 +9,8 @@ from typing import Any, Mapping, Optional, Sequence, Union
 from .cover import Cover, make_cover
 from .elements import Container
 from .labels import check_labels
-from .page import parse_band
+from .page import Page, make_page, parse_band
+from .theme import Theme, make_theme
 
 
 class Report(Container):
@@ -47,6 +48,13 @@ class Report(Container):
     ``section_numbers`` numbers sections and headings ("1", "1.1", ...) in
     every format: ``True`` numbers three levels deep, an int 1-5 sets the
     depth, ``False`` (default) turns numbering off.
+
+    ``page`` sets the paper size, orientation and margins: a
+    :class:`~reportsmith.Page`, or just a size name such as ``"letter"``.
+
+    ``theme`` is a :class:`~reportsmith.Theme` with the accent colour,
+    heading colour and fonts to use in every format. (HTML's light / dark
+    setting is separate: ``to_html(theme="dark")``.)
     """
 
     def __init__(
@@ -63,6 +71,8 @@ class Report(Container):
         section_numbers: Union[bool, int] = False,
         cover: Union[None, bool, Cover] = False,
         labels: Optional[Mapping[str, str]] = None,
+        page: Union[None, str, Page] = None,
+        theme: Optional[Theme] = None,
     ):
         super().__init__()
         self.title = title
@@ -81,7 +91,9 @@ class Report(Container):
         if not 0 <= section_numbers <= 5:
             raise ValueError(f"section_numbers must be a bool or a depth 0-5, got {section_numbers}")
         self.section_numbers = section_numbers
-        self.cover = cover  # normalized by the setter
+        self.cover = cover  # normalized by the setters
+        self.page = page
+        self.theme = theme
         if date is None:
             self.date = _dt.date.today().isoformat()
         elif isinstance(date, (_dt.date, _dt.datetime)):
@@ -99,6 +111,25 @@ class Report(Container):
     @cover.setter
     def cover(self, value: Union[None, bool, Cover]) -> None:
         self._cover = make_cover(value)
+
+    @property
+    def page(self) -> Page:
+        """The report's :class:`~reportsmith.Page`. May be set to a ``Page``,
+        a size name, or ``None`` for the default."""
+        return self._page
+
+    @page.setter
+    def page(self, value: Union[None, str, Page]) -> None:
+        self._page = make_page(value)
+
+    @property
+    def theme(self) -> Theme:
+        """The report's :class:`~reportsmith.Theme`; ``None`` resets it."""
+        return self._theme
+
+    @theme.setter
+    def theme(self, value: Optional[Theme]) -> None:
+        self._theme = make_theme(value)
 
     # -- export ----------------------------------------------------------
 

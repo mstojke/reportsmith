@@ -27,6 +27,9 @@ Documentation = "https://reportsmith.readthedocs.io/en/latest/index.html"
 Changelog = "https://github.com/mstojke/reportsmith/blob/main/CHANGELOG.md"
 Issues = "https://github.com/mstojke/reportsmith/issues"
 
+[project.scripts]
+reportsmith = "reportsmith.cli:main"
+
 [project.optional-dependencies]
 pdf = ["fpdf2>=2.8.4"]
 highlight = ["pygments"]

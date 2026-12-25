@@ -71,6 +71,7 @@ def build_table(
     striped: bool = False,
     footer: Optional[Sequence[Any]] = None,
     styles: Optional[Mapping[Any, Callable[[Any], Any]]] = None,
+    header_groups: Optional[Sequence[Any]] = None,
 ) -> "Table":
     """Shared core: select columns, format values and build a :class:`Table`."""
     from .elements import Cell, Table
@@ -131,7 +132,7 @@ def build_table(
                     row_cells[j] = Cell(row_cells[j], **options)
     return Table(
         labels, cells, caption=caption, align=align, label=label,
-        widths=widths, striped=striped, footer=footer,
+        widths=widths, striped=striped, footer=footer, header_groups=header_groups,
     )
 
 

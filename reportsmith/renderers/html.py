@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 from ..elements import (
     Callout,
+    CaptionList,
     CellStyle,
     CodeBlock,
     Element,
@@ -30,12 +31,13 @@ from ..elements import (
     TableOfContents,
 )
 from ..assets import data_uri, path_reference
-from ..colors import BACKGROUND_COLORS, DARK_BACKGROUND_COLORS, DARK_TEXT_COLORS, TEXT_COLORS
+from ..colors import BACKGROUND_COLORS, DARK_BACKGROUND_COLORS, DARK_TEXT_COLORS, TEXT_COLORS, for_dark, to_hex
 from ..highlight import html_css as highlight_css, html_spans, require_pygments
-from ..inline import Inline, InlineContent
-from ..labels import callout_title, labels_for, toc_title
-from ..numbering import HTML_PREFIXES, Numbering, iter_elements
+from ..inline import Inline, InlineContent, has_span, map_spans
+from ..labels import callout_title, caption_list_title, labels_for, toc_title
+from ..numbering import HTML_PREFIXES, Numbering, iter_elements, listed_kinds, turns_landscape
 from ..page import segments
+from ..theme import Theme
 from ..toc import TocEntry, build_tree, collect_entries, find_tocs, heading_anchors
 
 if TYPE_CHECKING:
@@ -160,12 +162,42 @@ _PRINT_CSS = (
 
 THEMES = ("auto", "light", "dark")
 
+_FONT_STACK = '-apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
 
-def theme_css(theme: str = "auto") -> str:
+
+def brand_css(brand: Theme, theme: str = "auto") -> str:
+    """Rules that apply a report's :class:`~reportsmith.Theme` on top of the
+    default stylesheet in the given colour theme."""
+
+    def variables(dark: bool) -> str:
+        out = ""
+        for name, value in (("accent", brand.accent), ("heading", brand.heading_color)):
+            if value is not None:
+                out += f" --{name}: {for_dark(value) if dark else to_hex(value)};"
+        return out
+
+    css = ""
+    if variables(False):
+        css += f":root {{{variables(theme == 'dark')} }}\n"
+        if theme == "auto":
+            css += f"@media (prefers-color-scheme: dark) {{ :root {{{variables(True)} }} }}\n"
+        if theme != "light":  # printing always uses the light colours
+            css += f"@media print {{ :root {{{variables(False)} }} }}\n"
+    if brand.heading_color is not None:
+        css += "h1, h2, h3, h4, h5, h6 { color: var(--heading); }\n"
+    if brand.font is not None:
+        css += f"body {{ font-family: {_css_string(brand.font)}, {_FONT_STACK}; }}\n"
+    if brand.mono_font is not None:
+        css += f"code, pre {{ font-family: {_css_string(brand.mono_font)}, monospace; }}\n"
+    return css
+
+
+def theme_css(theme: str = "auto", brand: Optional[Theme] = None) -> str:
     """The default stylesheet for a colour theme.
 
     ``"auto"`` follows the reader's light/dark preference
     (``prefers-color-scheme``); ``"light"`` and ``"dark"`` are fixed.
+    ``brand`` adds a report's :class:`~reportsmith.Theme`.
     """
     if theme not in THEMES:
         raise ValueError(f"theme must be one of {', '.join(map(repr, THEMES))}, got {theme!r}")
@@ -177,13 +209,7 @@ def theme_css(theme: str = "auto") -> str:
         )
     else:
         root = ":root {\n" + (_LIGHT_VARS if theme == "light" else _DARK_VARS) + "}\n"
-    return root + _BASE_CSS + _PRINT_CSS
-
-
-_BOX_STYLE = (
-    'font: 9pt -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; '
-    "color: #6b7280;"
-)
+    return root + _BASE_CSS + _PRINT_CSS + (brand_css(brand, theme) if brand is not None else "")
 
 
 def _css_string(text: str) -> str:
@@ -193,11 +219,15 @@ def _css_string(text: str) -> str:
 
 
 def page_css(report: "Report") -> str:
-    """``@page`` rules for the report's running header and footer.
+    """``@page`` rules: the paper size and margins, when the report sets
+    them, and its running header and footer.
 
     Margin boxes print in Chromium-based browsers and paged-media tools
     (WeasyPrint, Paged.js, Prince); other browsers ignore them.
     """
+    page = report.page
+    family = f"{_css_string(report.theme.font)}, " if report.theme.font else ""
+    box_style = f"font: 9pt {family}{_FONT_STACK}; color: #6b7280;"
     boxes = []
     for band, edge in ((report.header, "top"), (report.footer, "bottom")):
         if band is None:
@@ -209,10 +239,28 @@ def page_css(report: "Report") -> str:
                 {"page": "counter(page)", "pages": "counter(pages)"}.get(kind) or _css_string(value)
                 for kind, value in segments(text, report)
             )
-            boxes.append(f"  @{edge}-{position} {{ content: {content}; {_BOX_STYLE} }}\n")
-    if not boxes:
+            boxes.append(f"  @{edge}-{position} {{ content: {content}; {box_style} }}\n")
+    margins = page.box(20, 18)
+    landscape = turns_landscape(report)
+    size = "" if page.is_default_size and not landscape else f"  size: {page.width:g}mm {page.height:g}mm;\n"
+    if not (boxes or size or page.margins is not None):
         return ""
-    css = "@page {\n  margin: 20mm 18mm;\n" + "".join(boxes) + "}\n"
+    edge_css = "20mm 18mm" if page.margins is None else " ".join(f"{m:g}mm" for m in margins)
+    css = f"@page {{\n{size}  margin: {edge_css};\n" + "".join(boxes) + "}\n"
+    if size:
+        # A picture as wide as a landscape page can be taller than it.
+        room = page.height - margins[0] - margins[2]
+        css += f"@media print {{ img {{ max-height: {room * 0.85:.0f}mm; object-fit: contain; }} }}\n"
+    if landscape:
+        turned = page.turned
+        room = turned.height - margins[0] - margins[2]
+        css += (
+            f"@page rs-landscape {{\n  size: {turned.width:g}mm {turned.height:g}mm;\n}}\n"
+            "@media print {\n"
+            "  .rs-landscape { page: rs-landscape; break-before: page; break-after: page; }\n"
+            f"  .rs-landscape img {{ max-height: {room * 0.85:.0f}mm; }}\n"
+            "}\n"
+        )
     # The first page has the title block instead of a header; a cover
     # page has neither header nor footer.
     edges = ("top", "bottom") if report.cover is not None else ("top",) if report.header is not None else ()
@@ -298,7 +346,7 @@ def has_math(report: "Report") -> bool:
         if isinstance(el, Equation):
             return True
         for parts in _inline_lists(el):
-            if any(isinstance(p, Inline) and p.style == "math" for p in parts):
+            if has_span(parts, "math"):
                 return True
     return False
 
@@ -315,7 +363,7 @@ def _inline_lists(el: Element) -> list[list[InlineContent]]:
             out.extend(_inline_lists(item) if isinstance(item, ListElement) else [item])
         return out
     if isinstance(el, Table):
-        rows = [el.headers, *el.rows] + ([el.footer] if el.footer is not None else [])
+        rows = [[parts for _, parts, _ in el.header_groups], el.headers, *el.rows] + ([el.footer] if el.footer is not None else [])
         return [cell for row in rows for cell in row]
     if isinstance(el, DefinitionList):
         return [part for pair in el.items for part in pair]
@@ -348,6 +396,8 @@ class HtmlRenderer:
         self.full_document = full_document
         self.mathjax = mathjax
         self.css = theme_css(theme) if css is None else css
+        # The report's theme styles the built-in stylesheet, not a custom one.
+        self._brand_theme = theme if css is None else None
         self.highlight = highlight
         if highlight:
             require_pygments()
@@ -371,6 +421,7 @@ class HtmlRenderer:
             for name, value in meta
             if value
         )
+        brand = brand_css(report.theme, self._brand_theme) if self._brand_theme is not None else ""
         return (
             "<!DOCTYPE html>\n"
             f'<html lang="{escape(report.language, quote=True)}">\n<head>\n'
@@ -378,7 +429,7 @@ class HtmlRenderer:
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             f"{meta_tags}"
             f"<title>{escape(report.title)}</title>\n"
-            f"<style>\n{self.css}{page_css(report)}</style>\n"
+            f"<style>\n{self.css}{brand}{page_css(report)}</style>\n"
             f"{self._math_scripts(report)}"
             "</head>\n<body>\n"
             f"{body}"
@@ -396,6 +447,8 @@ class HtmlRenderer:
         for el in iter_elements(report):
             if isinstance(el, Section) and el.label:
                 self._anchors[id(el)] = f"sec-{el.label}"
+        self._listed = listed_kinds(report)
+        self._landscape = not report.page.is_portrait  # already sideways
         parts = [self._cover(report) if report.cover is not None else self._title_block(report, self._labels)]
         self._footnotes: list[str] = []
         for child in report.children:
@@ -469,8 +522,13 @@ class HtmlRenderer:
     def _render_element(self, el: Element) -> str:
         if isinstance(el, Section):
             level = el._level
+            turn = el.landscape and not self._landscape
+            self._landscape = self._landscape or turn
             out = [f"<h{level}{self._id(el)}>{self._numbered(el, el.title_parts)}</h{level}>\n"]
             out.extend(self._render_element(child) for child in el.children)
+            if turn:
+                self._landscape = False
+                out = ['<div class="rs-landscape">\n', *out, "</div>\n"]
             return "".join(out)
         if isinstance(el, Heading):
             return f"<h{el.level}{self._id(el)}>{self._numbered(el, el.parts)}</h{el.level}>\n"
@@ -524,6 +582,8 @@ class HtmlRenderer:
             return el.content + "\n" if el.format in ("html", "both") else ""
         if isinstance(el, TableOfContents):
             return self._toc(el)
+        if isinstance(el, CaptionList):
+            return self._caption_list(el)
         if isinstance(el, Callout):
             out = [
                 f'<div class="callout callout-{el.kind}">\n',
@@ -556,11 +616,9 @@ class HtmlRenderer:
                 anchor = escape(self._anchors[id(entry.element)], quote=True)
                 # Links can't nest inside the entry's own <a>; keep their
                 # text. Footnote markers belong to the heading, not the TOC.
-                parts = [
-                    p.text if isinstance(p, Inline) and p.style == "link" else p
-                    for p in entry.parts
-                    if not (isinstance(p, Inline) and p.style == "footnote")
-                ]
+                parts = map_spans(entry.parts, lambda s: (
+                    [] if s.style == "footnote" else list(s.content) if s.style == "link" else [s]
+                ))
                 number = f'<span class="section-number">{entry.number}</span> ' if entry.number else ""
                 out.append(f'<li><a href="#{anchor}">{number}{self._inline(parts)}</a>')
                 if entry.children:
@@ -577,7 +635,8 @@ class HtmlRenderer:
 
     def _list(self, el: ListElement) -> str:
         tag = "ol" if el.ordered else "ul"
-        out = [f"<{tag}>\n"]
+        start = f' start="{el.start}"' if el.ordered and el.start != 1 else ""
+        out = [f"<{tag}{start}>\n"]
         for item in el.items:
             if isinstance(item, ListElement):
                 # Nested list lives inside the preceding <li> per HTML spec;
@@ -592,11 +651,35 @@ class HtmlRenderer:
         out.append(f"</{tag}>\n")
         return "".join(out)
 
-    def _target_id(self, el: "Figure | Table") -> str:
-        if not el.label:
+    def _caption_list(self, el: CaptionList) -> str:
+        items = self._numbering.captioned[el.kind]
+        if not items:
             return ""
-        prefix = "fig" if isinstance(el, Figure) else "tbl"
-        return f' id="{prefix}-{escape(el.label, quote=True)}"'
+        title = caption_list_title(el, self._labels)
+        label = escape(title or self._labels[f"list_of_{el.kind}s"], quote=True)
+        out = [f'<nav class="toc" aria-label="{label}">\n']
+        if title:
+            out.append(f'<div class="toc-title">{escape(title)}</div>\n')
+        out.append("<ul>\n")
+        out.extend(
+            f'<li><a href="#{self._target(item)}">{self._numbering.caption_label(item)}: '
+            f"{escape(item.caption)}</a></li>\n"
+            for item in items
+        )
+        out.append("</ul>\n</nav>\n")
+        return "".join(out)
+
+    def _target(self, el: "Figure | Table") -> str:
+        """The id of a figure or table that something links to, or ``""``."""
+        kind = "figure" if isinstance(el, Figure) else "table"
+        if el.label:
+            return f"{HTML_PREFIXES[kind]}-{escape(el.label, quote=True)}"
+        number = self._numbering.number(el)
+        return f"{kind}-{number}" if number and kind in self._listed else ""
+
+    def _target_id(self, el: "Figure | Table") -> str:
+        target = self._target(el)
+        return f' id="{target}"' if target else ""
 
     def _caption(self, el: "Figure | Table") -> str:
         label = self._numbering.caption_label(el)
@@ -627,24 +710,30 @@ class HtmlRenderer:
             out.extend(f'<col style="width:{w * 100:.4g}%">' for w in el.widths)
             out.append("</colgroup>\n")
         out.append("<thead>\n<tr>")
+        if el.header_groups:
+            for _, parts, colspan in el.header_groups:
+                span = f' colspan="{colspan}" scope="colgroup"' if colspan > 1 else ""
+                out.append(f'<th{span} style="text-align:center">{self._inline(parts)}</th>')
+            out.append("</tr>\n<tr>")
         for header, align in zip(el.headers, el.align):
             out.append(f'<th style="text-align:{align}">{self._inline(header)}</th>')
         out.append("</tr>\n</thead>\n<tbody>\n")
-        for i, row in enumerate(el.rows):
+        for i in range(len(el.rows)):
             out.append("<tr>")
-            for j, (cell, align) in enumerate(zip(row, el.align)):
-                out.append(self._td(cell, align, el.style_at(i, j)))
+            for j, cell, rowspan, colspan in el.row_cells(i):
+                out.append(self._td(cell, el.align[j], el.style_at(i, j), rowspan, colspan))
             out.append("</tr>\n")
         out.append("</tbody>\n")
         if el.footer is not None:
             out.append("<tfoot>\n<tr>")
-            for j, (cell, align) in enumerate(zip(el.footer, el.align)):
-                out.append(self._td(cell, align, el.footer_styles.get(j, CellStyle())))
+            for j, cell, colspan in el.footer_cells():
+                out.append(self._td(cell, el.align[j], el.footer_styles.get(j, CellStyle()), 1, colspan))
             out.append("</tr>\n</tfoot>\n")
         out.append("</table>\n")
         return "".join(out)
 
-    def _td(self, parts: list[InlineContent], align: str, style: CellStyle) -> str:
+    def _td(self, parts: list[InlineContent], align: str, style: CellStyle,
+            rowspan: int = 1, colspan: int = 1) -> str:
         # Named colours are classes, so they follow the theme; hex values
         # are inline styles.
         classes, css = [], [f"text-align:{align}"]
@@ -658,6 +747,8 @@ class HtmlRenderer:
             else:
                 classes.append(prefix + value)
         cls = f' class="{" ".join(classes)}"' if classes else ""
+        cls += f' rowspan="{rowspan}"' if rowspan > 1 else ""
+        cls += f' colspan="{colspan}"' if colspan > 1 else ""
         return f'<td{cls} style="{";".join(css)}">{self._inline(parts)}</td>'
 
     # -- inline ----------------------------------------------------------
@@ -672,7 +763,7 @@ class HtmlRenderer:
         return "".join(out)
 
     def _span(self, span: Inline) -> str:
-        text = escape(span.text)
+        text = self._inline(list(span.children)) if span.children else escape(span.text)
         if span.style == "bold":
             return f"<strong>{text}</strong>"
         if span.style == "italic":
@@ -683,6 +774,8 @@ class HtmlRenderer:
             return f'<span class="math">\\({text}\\)</span>'
         if span.style == "link":
             return f'<a href="{escape(span.href, quote=True)}">{text}</a>'
+        if span.style == "break":
+            return "<br>\n"
         if span.style == "strike":
             return f"<del>{text}</del>"
         if span.style in ("sub", "sup"):

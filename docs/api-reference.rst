@@ -10,7 +10,7 @@ Everything documented here is importable from the top-level package:
 .. code-block:: python
 
    from reportsmith import (
-       Report, Cover, Section,
+       Report, Cover, Page, Theme, Section,
        Heading, Paragraph, Quote, CodeBlock, ListElement, DefinitionList,
        TaskList, PageBreak, Table, Image,
        HorizontalRule, Raw, TableOfContents, Callout, Figure, Cell, Equation,
@@ -30,7 +30,7 @@ Type aliases
 Report
 ======
 
-.. py:class:: Report(title, author="", date=None, subtitle="", description="", keywords=(), language="en", header=None, footer="{page}", section_numbers=False, cover=False, labels=None)
+.. py:class:: Report(title, author="", date=None, subtitle="", description="", keywords=(), language="en", header=None, footer="{page}", section_numbers=False, cover=False, labels=None, page=None, theme=None)
 
    Top-level container.
 
@@ -69,8 +69,12 @@ Report
    :param cover: ``True`` for a cover page with the title, subtitle, author
       and date, or a :class:`Cover`; ``False`` / ``None`` (default) for the
       usual title block. Also settable later as ``report.cover``.
-   :raises TypeError: if *keywords* is a single string, or *cover* is not a
-      bool, ``None`` or :class:`Cover`.
+   :param page: Paper size, orientation and margins: a :class:`Page`, or a
+      size name such as ``"letter"``. Also settable as ``report.page``.
+   :param theme: A :class:`Theme` with the colours and fonts for every
+      format. Also settable as ``report.theme``.
+   :raises TypeError: if *keywords* is a single string, or *cover*, *page* or
+      *theme* has the wrong type.
    :raises ValueError: for an invalid header/footer template or numbering
       depth.
 
@@ -173,6 +177,37 @@ Report
    :raises ValueError: if *logo_width* is outside (0, 1].
    :raises TypeError: for an unsupported *logo* source.
 
+.. py:class:: Page(size="a4", orientation=None, margins=None)
+
+   Page setup for :class:`Report`, used by PDF, Word, LaTeX and printed HTML.
+   Frozen dataclass.
+
+   :param size: ``"a3"``, ``"a4"``, ``"a5"``, ``"letter"``, ``"legal"``,
+      ``"tabloid"``, or ``(width, height)`` in millimetres.
+   :param orientation: ``"portrait"`` or ``"landscape"``. ``None`` is
+      portrait for named sizes, and leaves a ``(width, height)`` as it is.
+   :param margins: Millimetres: one number, ``(vertical, horizontal)`` or
+      ``(top, right, bottom, left)``. ``None`` keeps each format's default.
+   :raises ValueError: for an unknown size or orientation, or margins that
+      leave less than 40 mm for content.
+   :raises TypeError: for sizes or margins that aren't numbers.
+
+   ``width``, ``height`` and ``dimensions`` give the size in millimetres with
+   the orientation applied.
+
+.. py:class:: Theme(accent=None, heading_color=None, font=None, mono_font=None)
+
+   Colours and fonts for :class:`Report`, used by HTML, LaTeX, PDF and Word.
+   Frozen dataclass; ``None`` keeps a format's default.
+
+   :param accent: Colour of links and the cover's rule: a hex value or a
+      :class:`Cell` colour name.
+   :param heading_color: Colour of the title and headings.
+   :param font: Font family name for text. PDF export embeds the installed
+      TrueType font, or warns (``UserWarning``) and uses a default.
+   :param mono_font: Font family name for code.
+   :raises ValueError: for an invalid colour or font name.
+
 Container (builder API)
 =======================
 
@@ -188,11 +223,11 @@ Container (builder API)
 
       The elements added so far, in order.
 
-   .. py:method:: section(title, label="") -> Section
+   .. py:method:: section(title, label="", landscape=False) -> Section
 
       Add a nested :class:`Section`. Returns the *new* section (not the
       container), usable as a context manager. *label* lets :func:`ref`
-      refer to it.
+      refer to it. ``landscape=True`` puts it on landscape pages.
 
    .. py:method:: heading(content, level=None) -> Container
 
@@ -221,9 +256,10 @@ Container (builder API)
 
       Add a :class:`ListElement` with ``ordered=False``.
 
-   .. py:method:: numbered_list(items) -> Container
+   .. py:method:: numbered_list(items, start=1) -> Container
 
-      Add a :class:`ListElement` with ``ordered=True``.
+      Add a :class:`ListElement` with ``ordered=True``, counting from
+      *start*.
 
    .. py:method:: definition_list(items) -> Container
 
@@ -237,7 +273,7 @@ Container (builder API)
 
       Add a :class:`PageBreak`.
 
-   .. py:method:: table(headers, rows, caption="", align=None, label="", widths=None, striped=False, footer=None) -> Container
+   .. py:method:: table(headers, rows, caption="", align=None, label="", widths=None, striped=False, footer=None, header_groups=None) -> Container
 
       Add a :class:`Table`.
 
@@ -265,9 +301,26 @@ Container (builder API)
 
       Add a :class:`Raw` passthrough block.
 
+   .. py:method:: markdown(text, math=True) -> Container
+
+      Add content written in Markdown (CommonMark's everyday syntax, with
+      GitHub's tables, task lists, strikethrough, alerts, footnotes and
+      math). Headings become nested sections, or plain headings in a callout.
+      HTML tags are shown as text. ``math=False`` keeps dollar signs as text.
+      Captions, labels and references follow Pandoc:
+      ``![Sales](sales.png){#fig:sales}``, ``Table: Costs {#tbl:costs}``,
+      ``[@fig:sales]``.
+
+      :raises TypeError: if *text* is not a string.
+
    .. py:method:: toc(title=None, depth=3) -> Container
 
       Add a :class:`TableOfContents` for the whole report.
+
+   .. py:method:: list_of_figures(title=None) -> Container
+   .. py:method:: list_of_tables(title=None) -> Container
+
+      Add a :class:`CaptionList` of the report's figures or tables.
 
    .. py:method:: callout(kind="note", content=None, title="") -> Callout
 
@@ -306,7 +359,7 @@ Elements
 All elements subclass ``reportsmith.elements.Element`` and are
 render-agnostic.
 
-.. py:class:: Section(title, level=1, label="")
+.. py:class:: Section(title, level=1, label="", landscape=False)
 
    Titled container; includes the full builder API from
    :class:`Container`. ``__enter__``/``__exit__`` are no-ops so it can be
@@ -330,12 +383,12 @@ render-agnostic.
    triple-backtick fence. HTML: ``<pre><code class="language-...">`` with
    escaped source.
 
-.. py:class:: ListElement(items, ordered=False)
+.. py:class:: ListElement(items, ordered=False, start=1)
 
    Items are ``TextLike`` or nested :class:`ListElement` instances. A
    nested list attaches to the preceding item (indents in Markdown; goes
    inside the previous ``<li>`` in HTML) and does not consume a number in
-   ordered lists.
+   ordered lists, which count from *start*.
 
 .. py:class:: DefinitionList(items)
 
@@ -361,7 +414,7 @@ render-agnostic.
    ``\clearpage``. HTML: ``<div class="page-break">``, a break when
    printed. Markdown: an invisible ``<div style="break-after: page">``.
 
-.. py:class:: Table(headers, rows, caption="", align=None, label="", widths=None, striped=False, footer=None)
+.. py:class:: Table(headers, rows, caption="", align=None, label="", widths=None, striped=False, footer=None, header_groups=None)
 
    :param headers: ``Sequence[TextLike]`` — one entry per column.
    :param rows: ``Sequence[Sequence[TextLike]]``.
@@ -376,13 +429,19 @@ render-agnostic.
    :param bool striped: Shade every other body row.
    :param footer: A totals row (one cell per column), bold and set apart;
       cells may be :class:`Cell`.
+   :param header_groups: A row above the headers that groups columns: text,
+      or ``Cell(text, colspan=n)``, together filling every column.
    :raises TypeError: for a :class:`Cell` among the headers.
-   :raises ValueError: for row-width mismatch, wrong ``align`` length, an
+   :raises ValueError: for rows that don't fill the columns, merged cells
+      that overlap or go past the last row, wrong ``align`` length, an
       invalid ``align`` value, or an invalid label / label without caption.
 
    Row and footer cells may be :class:`Cell` objects for styling; plain
    cells are unstyled. ``style_at(row, column)`` returns a body cell's
    :class:`CellStyle`, ``footer_styles`` maps footer columns to theirs.
+   ``rows`` has an entry for every column, empty for those merged into
+   another cell; ``row_cells(row)`` gives ``(column, content, rowspan,
+   colspan)`` for the others.
 
    Markdown cells escape ``|`` and turn embedded newlines into ``<br>``.
 
@@ -478,7 +537,7 @@ render-agnostic.
       The image as ``(bytes, format)``; plots are rendered as
       *plot_format*.
 
-.. py:class:: Cell(content, color=None, background=None, bold=False)
+.. py:class:: Cell(content, color=None, background=None, bold=False, colspan=1, rowspan=1)
 
    A styled table cell, usable in a table's rows and footer (not headers).
 
@@ -489,7 +548,9 @@ render-agnostic.
    :param background: Background colour, same choices; names use pale
       tints.
    :param bool bold: Bold text (the only style Markdown can show).
-   :raises ValueError: for an unknown colour.
+   :param int colspan: How many columns the cell covers.
+   :param int rowspan: How many rows it covers (body cells only).
+   :raises ValueError: for an unknown colour, or a span below 1.
 
    Named colours follow the HTML theme (light shades when printing); hex
    values are used as given. HTML: classes ``cell-<name>`` /
@@ -535,6 +596,15 @@ render-agnostic.
 
    :raises ValueError: unless ``1 <= depth <= 5``.
 
+.. py:class:: CaptionList(kind="figure", title=None)
+
+   Lists the report's captioned figures (``kind="figure"``) or tables
+   (``"table"``), with page numbers in PDF, LaTeX and Word. ``title=None``
+   uses the report's "list_of_figures" / "list_of_tables" label; ``""``
+   omits the title. Nothing is rendered when there is nothing to list.
+
+   :raises ValueError: for any other ``kind``.
+
 .. py:class:: Callout(kind="note", content=None, title="", level=1)
 
    A highlighted box holding block content. Includes the builder API from
@@ -570,10 +640,16 @@ plain. Markdown output is unchanged.
 Inline spans
 ============
 
-.. py:class:: Inline(style, text, href="")
+.. py:class:: Inline(style, text, href="", children=())
 
    Frozen dataclass representing a styled span of text. An ``Inline`` with
-   an unknown style renders as its plain text in both formats.
+   an unknown style renders as its plain text in every format. ``children``
+   holds the content of a span that contains other spans; ``text`` is always
+   its plain text.
+
+   The *text* of :func:`bold`, :func:`italic`, :func:`strike`, :func:`sub`,
+   :func:`sup` and :func:`link` is ``TextLike``: a string, another span, or a
+   list mixing the two.
 
 .. py:function:: bold(text) -> Inline
 
@@ -590,6 +666,9 @@ Inline spans
 .. py:function:: link(text, href) -> Inline
 
    Markdown ``[text](href)``; HTML ``<a href="...">``.
+
+   :raises ValueError: if *text* contains a link, :func:`ref` or
+      :func:`footnote`.
 
 .. py:function:: strike(text) -> Inline
 
@@ -665,16 +744,17 @@ are convenience wrappers around these.
 
 .. py:function:: reportsmith.renderers.html.page_css(report) -> str
 
-   ``@page`` rules for the report's running header and footer (margin
-   boxes), included in full HTML documents; ``""`` when there are none.
+   ``@page`` rules for the report's page setup and running header and footer
+   (margin boxes), included in full HTML documents; ``""`` when there are
+   none.
 
-.. py:function:: reportsmith.renderers.html.theme_css(theme="auto") -> str
+.. py:function:: reportsmith.renderers.html.theme_css(theme="auto", brand=None) -> str
 
    The default stylesheet for a theme; ``DEFAULT_CSS`` is
    ``theme_css("auto")``. All colours are CSS variables: ``--text``,
    ``--muted``, ``--border``, ``--accent``, ``--code-bg``, ``--bg``,
    ``--note``, ``--tip``, ``--important``, ``--warning``, ``--caution``.
-   Includes a print stylesheet.
+   Includes a print stylesheet. *brand* adds a report's :class:`Theme`.
 
    All text content and attribute values are HTML-escaped; table alignment
    is emitted as inline ``text-align`` styles.
@@ -727,12 +807,14 @@ are convenience wrappers around these.
 
 .. py:class:: PdfRenderer(fonts=None, mono_fonts=None, highlight=False)
 
-   Renders a Report to an A4 PDF document. Requires the optional ``fpdf2``
+   Renders a Report to a PDF document (A4, unless the report has a
+   :class:`Page`). Requires the optional ``fpdf2``
    dependency (``pip install reportsmith[pdf]``), imported lazily on
    :meth:`render <PdfRenderer.render>`.
 
    :param fonts: optional ``(regular, bold, italic, bold-italic)`` TTF path
-      quadruple for body text. ``None`` auto-detects a Unicode-capable
+      quadruple for body text. ``None`` uses the font of the report's
+      :class:`Theme`, or auto-detects a Unicode-capable
       system family (Arial/Segoe UI on Windows, DejaVu on Linux, Arial on
       macOS); ``()`` forces the built-in Latin-1 core Helvetica, degrading
       unsupported characters to ``?``.
@@ -750,6 +832,19 @@ are convenience wrappers around these.
    plain text); :class:`Raw` content is skipped.
 
    .. py:method:: render(report) -> bytes
+
+Command line
+============
+
+``reportsmith build INPUT -o FILE [-o FILE ...] [options]`` builds a report
+from a Markdown file; ``reportsmith build --help`` lists the options, and
+:doc:`user-guide` explains them. ``python -m reportsmith`` is the same command.
+
+.. py:function:: reportsmith.cli.main(argv=None) -> int
+
+   Run the command with a list of arguments (default ``sys.argv[1:]``).
+   Returns 0, or 1 after printing an error; wrong usage raises
+   :class:`SystemExit` with status 2.
 
 Exceptions
 ==========

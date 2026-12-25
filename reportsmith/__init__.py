@@ -20,6 +20,7 @@ Quick start::
 from .inline import Inline, bold, code, footnote, italic, link, math, ref, strike, sub, sup
 from .elements import (
     Callout,
+    CaptionList,
     Cell,
     CodeBlock,
     Equation,
@@ -39,6 +40,8 @@ from .elements import (
     TableOfContents,
 )
 from .cover import Cover
+from .page import Page
+from .theme import Theme
 from .report import Report
 from .renderers.markdown import MarkdownRenderer
 from .renderers.html import HtmlRenderer
@@ -51,12 +54,15 @@ __version__ = "1.0.0"
 __all__ = [
     "Report",
     "Cover",
+    "Page",
+    "Theme",
     "Section",
     "Heading",
     "Paragraph",
     "Table",
     "Cell",
     "TableOfContents",
+    "CaptionList",
     "ListElement",
     "DefinitionList",
     "TaskList",
