@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+### Changed
+
+## [1.0.0] - 2026-12-25
+
+### Added
+
+- Nested inline styles: `bold()`, `italic()`, `strike()`, `sub()`, `sup()`
+  and the text of `link()` take other spans, or a list mixing them with
+  strings, so bold links and bold italic work in every format. A link can't
+  contain another link, `ref()` or `footnote()`. (In PDF table cells a link's
+  text has one style throughout.)
+- Page setup: `Report(page=Page(size, orientation, margins))`, or just a size
+  name (`page="letter"`), for PDF, Word, LaTeX and printed HTML. Sizes are
+  A3, A4, A5, Letter, Legal, Tabloid or `(width, height)` in millimetres.
+- Themes: `Report(theme=Theme(accent, heading_color, font, mono_font))`
+  applies one set of colours and fonts to HTML, LaTeX, PDF and Word. PDF
+  export finds installed TrueType fonts by family name, and warns when there
+  is none. `theme_css(theme, brand)` gives the HTML stylesheet with a theme.
+- Markdown input: `markdown(text)` on reports, sections and callouts turns
+  Markdown into elements, with headings as nested sections. It reads GitHub's
+  tables, task lists, alerts, footnotes and math too, and needs no extra
+  packages.
+- Command line tool: `reportsmith build report.md -o report.pdf` turns a
+  Markdown file into any of the formats (repeat `-o` for several). Title,
+  author, table of contents, page setup, theme and more come from options or
+  from front matter in the file. Also available as `python -m reportsmith`.
+- Captions, labels and references in Markdown input, written as in Pandoc:
+  `![Sales](sales.png){#fig:sales width=60%}` is a numbered figure,
+  `Table: Costs {#tbl:costs}` captions a table, `{#eq:x}` and `{#sec:x}` label
+  equations and headings, and `[@fig:sales]` refers to any of them.
+  `{.landscape}` after a heading gives a landscape section, and `{.striped}`
+  after a table's caption shades its rows.
+- Merged table cells: `Cell(..., colspan=2, rowspan=3)` in rows, `colspan` in
+  the footer, and `header_groups=[...]` for a row of headings above the
+  headers. Markdown, which can't merge cells, leaves the rest of them empty.
+- Landscape sections: `section(title, landscape=True)` puts a section on
+  landscape pages in a portrait report, in PDF, Word, LaTeX and printed HTML.
+- `list_of_figures()` and `list_of_tables()`, with page numbers in PDF, Word
+  and LaTeX, titled in the report's language. On the command line:
+  `--list-of-figures` and `--list-of-tables`.
+- `numbered_list(items, start=...)` counts from another number.
+- `examples/theme_example.py` and `examples/layout_example.py`, on the
+  examples site and compiled by the CI LaTeX job.
+
+### Changed
+
+- Figures that would be taller than the page are scaled down to fit it in PDF
+  and Word, instead of running off it.
+
+### Fixed
+
+- PDF: a table after a code block no longer takes on its grey background.
+- PDF: a reference to a figure that moved to the next page now links to that
+  page, not to the one before.
+- Markdown: lists nested in a numbered list are indented enough to be read as
+  nested, and paths of figures with spaces in them are valid links.
+- LaTeX: a space after `{page}` in a header or footer is no longer lost
+  ("Page 1of 7").
+
 ## [0.9.0] - 2026-11-06
 
 ### Added
