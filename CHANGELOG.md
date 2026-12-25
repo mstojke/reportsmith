@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Markdown into elements, with headings as nested sections. It reads GitHub's
   tables, task lists, alerts, footnotes and math too, and needs no extra
   packages.
+- Command line tool: `reportsmith build report.md -o report.pdf` turns a
+  Markdown file into any of the formats (repeat `-o` for several). Title,
+  author, table of contents, page setup, theme and more come from options or
+  from front matter in the file. Also available as `python -m reportsmith`.
 - `numbered_list(items, start=...)` counts from another number.
 - `examples/theme_example.py`, on the examples site and compiled by the CI
   LaTeX job.

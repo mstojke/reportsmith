@@ -21,8 +21,9 @@ This guide walks through every feature. For a terse signature-level listing, see
 13. [Exporting to LaTeX](#exporting-to-latex)
 14. [Exporting to PDF](#exporting-to-pdf)
 15. [Exporting to Word](#exporting-to-word)
-16. [Customizing the HTML output](#customizing-the-html-output)
-17. [Escaping and safety](#escaping-and-safety)
+16. [Command line](#command-line)
+17. [Customizing the HTML output](#customizing-the-html-output)
+18. [Escaping and safety](#escaping-and-safety)
 
 ---
 
@@ -811,6 +812,60 @@ Word export needs no extra packages: reportsmith writes the `.docx` (Office Open
 - **`raw(...)` content is skipped**, as in PDF.
 
 By default the page is A4 with 2 cm margins and the body font is Calibri 11 pt; change them with [`page=`](#page-setup) and [`theme=`](#themes), or restyle in Word (Design / Styles) or with python-docx afterwards.
+
+## Command line
+
+`reportsmith build` turns a Markdown file into a report. The output's extension picks the format, and `-o` can be repeated:
+
+```bash
+reportsmith build report.md -o report.pdf
+```
+
+```bash
+reportsmith build report.md -o report.pdf -o report.html -o report.docx --toc --page letter
+```
+
+`python -m reportsmith build ...` does the same, and `-` as the input reads standard input. PDF needs the `pdf` extra, as in Python. The Markdown is read as described in [Markdown input](#markdown-input).
+
+**Settings** come from options, or from front matter: a block of `key: value` lines between two `---` lines at the top of the file. Options win over front matter.
+
+```markdown
+---
+title: Reliability Review
+author: Platform Team
+date: October 2026
+toc: true
+page: letter
+margins: [18, 25]
+footer: ["", "", "{page} / {pages}"]
+accent: "#0f766e"
+---
+
+Uptime was **99.97%** this quarter.
+```
+
+| Option | Front matter | Sets |
+| --- | --- | --- |
+| `--title`, `--subtitle`, `--author` | `title`, `subtitle`, `author` | The title block |
+| `--date` | `date` | The date, shown as given; `today` for today's. Left out unless given. |
+| `--lang` | `lang` | The [language of labels](#language-and-labels) |
+| | `description`, `keywords` | [Metadata](#metadata) |
+| `--toc`, `--cover` | `toc`, `cover` | A table of contents; a cover page |
+| `--section-numbers` | `section_numbers` | Section numbering; front matter may give a depth, 1–5 |
+| `--header`, `--footer` | `header`, `footer` | [Running header and footer](#page-headers-footers-and-numbers); front matter may give a `[left, centre, right]` list |
+| `--page`, `--landscape`, `--margins` | `page`, `landscape`, `margins` | [Page setup](#page-setup): a size name or `200x150`; margins like `20` or `18,25` |
+| `--accent`, `--heading-color`, `--font`, `--mono-font` | `accent`, `heading_color`, `font`, `mono_font` | The [theme](#themes) |
+| `--highlight` | `highlight` | [Syntax highlighting](#syntax-highlighting) |
+| `--html-theme` | `html_theme` | `auto`, `light` or `dark` HTML |
+| `--no-math` | `math: false` | Dollar signs as plain text |
+
+Yes/no options have an opposite, such as `--no-toc`, to override front matter. Other front matter keys are ignored. Only simple YAML is read: text, numbers, `true` / `false` and lists. Put quotes around values that start with `#`, such as colours.
+
+**The title** is the `title` setting, or else the document's `#` heading if it starts with one and has no other, or else the file name.
+
+**Image paths** are relative to the Markdown file. PDF and Word embed the images; HTML, Markdown and LaTeX files refer to them where they are. A missing image gives a warning.
+
+The command exits with status 0, 1 if the report couldn't be built, or 2 for wrong usage.
 
 ## Customizing the HTML output
 

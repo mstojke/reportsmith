@@ -45,6 +45,7 @@ from .inline import (
     sub,
     sup,
 )
+from .toc import plain_text
 
 _MAX_NESTING = 12  # quotes and lists nested deeper are read as text
 
@@ -810,7 +811,7 @@ class _Builder:
         return [text or [""], *nested], others
 
 
-def add_markdown(target: Container, text: str, math: bool = True) -> None:
+def add_markdown(target: Container, text: str, math: bool = True, skip_title: bool = False) -> None:
     """Parse Markdown and add it to a report, section or callout.
 
     Simplified where reports have no matching element: quotes and list items
@@ -821,10 +822,25 @@ def add_markdown(target: Container, text: str, math: bool = True) -> None:
     """
     if not isinstance(text, str):
         raise TypeError(f"markdown() needs a string, got {type(text).__name__}")
+    parser, blocks = _parse(text, math)
+    _Builder(parser).fill(target, blocks[1:] if skip_title else blocks)
+
+
+def document_title(text: str, math: bool = True) -> str:
+    """The title of a Markdown document: its first block, if that is the only
+    level-1 heading, as plain text; else ``""``. ``add_markdown(...,
+    skip_title=True)`` leaves that heading out."""
+    parser, blocks = _parse(text, math)
+    top = [b for b in blocks if b.kind == "heading" and b.level == 1]
+    if len(top) != 1 or top[0] is not blocks[0]:
+        return ""
+    return plain_text(_Builder(parser).text(top[0].text)).strip()
+
+
+def _parse(text: str, math: bool) -> tuple[_Parser, list[_Block]]:
     parser = _Parser(math)
     lines = [_expand_tabs(line) for line in re.split(r"\r\n|\n|\r", text)]
-    blocks = parser.parse(lines)
-    _Builder(parser).fill(target, blocks)
+    return parser, parser.parse(lines)
 
 
 def _expand_tabs(line: str) -> str:

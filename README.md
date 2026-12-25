@@ -18,6 +18,7 @@ A small, dependency-free Python library for building reports programmatically an
 - Inline formatting helpers: `bold()`, `italic()`, `code()`, `link()`, `strike()`, `sub()`, `sup()`, `math()`, and numbered `footnote()`s — rendered natively in every format
 - Inline styles nest: `bold(link("docs", url))`, `italic(["see ", bold("this")])`
 - Markdown input: `report.markdown(text)` turns Markdown into sections, lists, tables, callouts and more, for any output format
+- Command line tool: `reportsmith build report.md -o report.pdf`
 - One `Theme(accent=..., heading_color=..., font=...)` for HTML, LaTeX, PDF and Word
 - Page setup: `Page(size="letter", orientation="landscape", margins=20)`
 - Figures from image files, image bytes, or matplotlib plots, with numbered captions ("Figure 1", "Table 2") and `ref()` cross-references
@@ -78,6 +79,22 @@ report.save("report.pdf")          # any format, chosen by the file extension
 ```
 
 Run `python example.py` for a fuller demo that writes `example_report.md`, `example_report.html`, `example_report.tex`, `example_report.docx`, and `example_report.pdf`.
+
+## Command line
+
+Turn a Markdown file into a report without writing any Python:
+
+```bash
+reportsmith build report.md -o report.pdf
+```
+
+Repeat `-o` for several formats, and set the rest with options or front matter:
+
+```bash
+reportsmith build report.md -o report.pdf -o report.docx --toc --cover --author "Jane Doe" --accent "#0f766e"
+```
+
+See `reportsmith build --help` and the [user guide](https://github.com/mstojke/reportsmith/blob/main/docs/user-guide.md#command-line).
 
 ## Examples
 

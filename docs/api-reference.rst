@@ -808,6 +808,19 @@ are convenience wrappers around these.
 
    .. py:method:: render(report) -> bytes
 
+Command line
+============
+
+``reportsmith build INPUT -o FILE [-o FILE ...] [options]`` builds a report
+from a Markdown file; ``reportsmith build --help`` lists the options, and
+:doc:`user-guide` explains them. ``python -m reportsmith`` is the same command.
+
+.. py:function:: reportsmith.cli.main(argv=None) -> int
+
+   Run the command with a list of arguments (default ``sys.argv[1:]``).
+   Returns 0, or 1 after printing an error; wrong usage raises
+   :class:`SystemExit` with status 2.
+
 Exceptions
 ==========
 
