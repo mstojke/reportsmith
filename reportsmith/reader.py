@@ -53,7 +53,6 @@ from .toc import plain_text
 
 _MAX_NESTING = 12  # quotes and lists nested deeper are read as text
 
-_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*")
 _FENCE = re.compile(r"( {0,3})(`{3,}|~{3,})[ \t]*(.*)")
 _RULE = re.compile(r" {0,3}([-*_])[ \t]*(?:\1[ \t]*){2,}")
 _SETEXT = re.compile(r" {0,3}(=+|-+)[ \t]*")
@@ -66,12 +65,10 @@ _NOTE_DEF = re.compile(r" {0,3}\[\^([^\]\s]+)\]:[ \t]*(.*)")
 _TABLE_RULE = re.compile(r" {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
 _COMMENT = re.compile(r" {0,3}<!--")
 _PAGE_BREAK = re.compile(r'[ \t]*<div style="(?:break|page-break)-after: ?(?:page|always);?"></div>[ \t]*')
-# {#label .class key=value}, at the end of a heading, image, caption or equation
-_ATTRIBUTES = re.compile(
-    r"""(?<![ \t])[ \t]*\{[ \t]*((?:(?:\#[A-Za-z0-9][\w.:-]*|\.[A-Za-z][\w-]*|[A-Za-z][\w-]*=(?:"[^"{}]*"|'[^'{}]*'|[^\s"'{}]+))(?=[ \t}])[ \t]*)+)\}[ \t]*$""",
-    re.ASCII,
+# One of the attributes in {#label .class key=value}
+_ATTRIBUTE = re.compile(
+    r"""#([A-Za-z0-9][\w.:-]*)|\.([A-Za-z][\w-]*)|([A-Za-z][\w-]*)=(?:"([^"]*)"|'([^']*)'|([^\s"']+))""", re.ASCII
 )
-_ATTRIBUTE = re.compile(r"""#([^\s]+)|\.([\w-]+)|([\w-]+)=(?:"([^"]*)"|'([^']*)'|(\S+))""")
 _TABLE_CAPTION = re.compile(r" {0,3}(?:[Tt]able)?:[ \t]+(\S.*)")
 _TAG = re.compile(r"\\tag\{[^{}]*\}\s*$")
 
@@ -103,19 +100,34 @@ class _Parser:
         self.labels: set[str] = set()
 
     def _attributes(self, text: str) -> tuple[str, str, dict[str, str]]:
-        """Split ``{#label .class key=value}`` off the end of some text."""
-        match = _ATTRIBUTES.search(text)
-        if match is None or text[:match.start()].endswith("\\"):
+        """Split ``{#label .class key=value}`` off the end of some text.
+
+        Read piece by piece rather than with one regular expression, which
+        could take very long on text made to be hard to match.
+        """
+        stripped = text.rstrip(" \t")
+        start = stripped.rfind("{")
+        inner = stripped[start + 1:-1].strip(" \t")
+        before = text[:max(start, 0)].rstrip(" \t")
+        if start < 0 or not stripped.endswith("}") or "}" in inner or not inner or before.endswith("\\"):
             return text, "", {}
         label, options = "", {}
-        for name, css_class, key, *values in _ATTRIBUTE.findall(match.group(1)):
+        i = 0
+        while i < len(inner):
+            match = _ATTRIBUTE.match(inner, i)
+            if match is None or inner[match.end():match.end() + 1] not in ("", " ", "\t"):
+                return text, "", {}  # just text in braces
+            name, css_class, key, *values = match.groups(default="")
             if name:
                 label = name
             else:
                 options[f".{css_class}" if css_class else key.lower()] = "".join(values)
+            i = match.end()
+            while inner[i:i + 1] in (" ", "\t"):
+                i += 1
         if label:
             self.labels.add(label)
-        return text[:match.start()], label, options
+        return before, label, options
 
     def _heading(self, text: str, level: int) -> _Block:
         text, label, options = self._attributes(text)
@@ -197,10 +209,10 @@ class _Parser:
         """Read the block starting at line ``i`` (anything but a paragraph)
         into ``blocks``; returns the line after it, or None if there is none."""
         line = lines[i]
-        match = _HEADING.fullmatch(line)
-        if match:
+        heading = _heading_line(line)
+        if heading:
             flush()
-            blocks.append(self._heading(match.group(2) or "", len(match.group(1))))
+            blocks.append(self._heading(*heading))
             return i + 1
         match = _FENCE.fullmatch(line)
         if match and not (match.group(2)[0] == "`" and "`" in match.group(3)):
@@ -296,7 +308,7 @@ class _Parser:
         line = lines[i]
         item = _ITEM.fullmatch(line)
         return bool(
-            _HEADING.fullmatch(line) or _FENCE.fullmatch(line) or _RULE.fullmatch(line) or _QUOTE.match(line)
+            _heading_line(line) or _FENCE.fullmatch(line) or _RULE.fullmatch(line) or _QUOTE.match(line)
             or (item and item.group(4))
         )
 
@@ -382,6 +394,22 @@ class _Parser:
         table.caption, table.label, table.options = self._attributes(caption)
         blocks.append(table)
         return i
+
+
+def _heading_line(line: str) -> Optional[tuple[str, int]]:
+    """The (text, level) of a ``## Heading`` line, without any closing ``#``s,
+    or None for another line. Not a regular expression, which would take very
+    long on a line with a long run of spaces."""
+    marks = line.lstrip(" ")
+    rest = marks.lstrip("#")
+    level = len(marks) - len(rest)
+    if len(line) - len(marks) > 3 or not 1 <= level <= 6 or (rest and rest[0] not in " \t"):
+        return None
+    text = rest.strip(" \t")
+    unclosed = text.rstrip("#")
+    if not unclosed or unclosed[-1] in " \t":  # "#"s right after a word belong to it
+        text = unclosed.rstrip(" \t")
+    return text, level
 
 
 def _dedent(line: str, n: int) -> str:

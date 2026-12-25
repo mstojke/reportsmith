@@ -294,3 +294,41 @@ class TestAttributes:
     def test_reference_in_a_link_and_a_note(self):
         md = report_from("[see @x](https://x.y)[^1]\n\n[^1]: Note @x\n\n# S {#x}").to_markdown()
         assert "see S" in md and "Note @x" in md
+
+    @pytest.mark.parametrize("text", [
+        "{" + "a=b=" * 50_000 + '"}', "{a=" + "b=c " * 50_000 + "!}", "{" * 200_000 + "}", "{" + "#a " * 50_000 + "!}",
+        "{" + ".a" * 100_000 + "}", '{a="' + "b " * 100_000 + "}",
+    ])
+    def test_hard_to_match_braces_are_quick(self, text):
+        import time
+
+        from reportsmith.reader import _Parser
+
+        start = time.perf_counter()
+        assert _Parser(True)._attributes(text) == (text, "", {})
+        assert time.perf_counter() - start < 2
+
+
+class TestHeadingLines:
+    @pytest.mark.parametrize("line, expected", [
+        ("# A", ("A", 1)), ("   ###### A b ", ("A b", 6)), ("#\tA", ("A", 1)), ("#", ("", 1)), ("# #", ("", 1)),
+        ("## A ##  ", ("A", 2)), ("# A ####### ", ("A", 1)), ("# C#", ("C#", 1)), ("# A # b", ("A # b", 1)),
+        ("# A # #", ("A #", 1)), ("#A", None), ("####### A", None), ("    # A", None), ("", None), ("A # B", None),
+    ])
+    def test_syntax(self, line, expected):
+        from reportsmith.reader import _heading_line
+
+        assert _heading_line(line) == expected
+
+    @pytest.mark.parametrize("line", [
+        "# x" + " " * 200_000 + "y", "# x" + "\t" * 200_000 + "y", "# " + "# " * 100_000 + "y",
+        "# x " + "#" * 200_000 + "y", "#" * 200_000, " " * 200_000 + "#",
+    ])
+    def test_long_lines_are_quick(self, line):
+        import time
+
+        from reportsmith.reader import _heading_line
+
+        start = time.perf_counter()
+        _heading_line(line)
+        assert time.perf_counter() - start < 2

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+### Fixed
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
@@ -67,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested, and paths of figures with spaces in them are valid links.
 - LaTeX: a space after `{page}` in a header or footer is no longer lost
   ("Page 1of 7").
+- Markdown input: text made to be hard to match, such as a heading with a very
+  long run of spaces or a long unfinished `{a=b=...`, no longer takes very long
+  to read. Headings and `{#label .class key=value}` attributes are now read in
+  time proportional to their length, with the same results.
 
 ## [0.9.0] - 2026-11-06
 
