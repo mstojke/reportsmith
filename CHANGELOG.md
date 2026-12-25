@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Changed
+
+## [1.0.0] - 2026-12-25
+
+### Added
+
 - Nested inline styles: `bold()`, `italic()`, `strike()`, `sub()`, `sup()`
   and the text of `link()` take other spans, or a list mixing them with
   strings, so bold links and bold italic work in every format. A link can't
