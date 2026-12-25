@@ -8,7 +8,7 @@ HTML they also adapt to the dark theme.
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Optional, Sequence
 
 #: Text colours (light theme / print).
 TEXT_COLORS = {
@@ -69,6 +69,23 @@ def to_hex(value: str, background: bool = False) -> str:
     if value.startswith("#"):
         return value
     return (BACKGROUND_COLORS if background else TEXT_COLORS)[value]
+
+
+def _luminance(rgb: Sequence[float]) -> float:
+    r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in (v / 255 for v in rgb))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def for_dark(value: str, background: str = "#111827", contrast: float = 5.0) -> str:
+    """A checked colour as ``"#rrggbb"``, mixed with as much white as it
+    needs to be readable on a dark background."""
+    rgb = to_rgb(value)
+    base = _luminance(to_rgb(background)) + 0.05
+    for step in range(21):
+        mixed = [round(c + (255 - c) * step / 20) for c in rgb]
+        if (_luminance(mixed) + 0.05) / base >= contrast:
+            break
+    return "#" + "".join(f"{c:02x}" for c in mixed)
 
 
 def to_rgb(value: str, background: bool = False) -> tuple[int, int, int]:

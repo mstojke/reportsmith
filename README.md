@@ -16,6 +16,10 @@ A small, dependency-free Python library for building reports programmatically an
 - Table styling: column widths, striped rows, a totals footer, and coloured / bold cells (`Cell(...)`, or `styles=` rules for data tables)
 - Elements: headings, paragraphs, tables (with alignment and captions), bullet/numbered lists (nestable), definition lists, task lists, page breaks, code blocks, block quotes, images, horizontal rules, and format-specific raw passthrough
 - Inline formatting helpers: `bold()`, `italic()`, `code()`, `link()`, `strike()`, `sub()`, `sup()`, `math()`, and numbered `footnote()`s — rendered natively in every format
+- Inline styles nest: `bold(link("docs", url))`, `italic(["see ", bold("this")])`
+- Markdown input: `report.markdown(text)` turns Markdown into sections, lists, tables, callouts and more, for any output format
+- One `Theme(accent=..., heading_color=..., font=...)` for HTML, LaTeX, PDF and Word
+- Page setup: `Page(size="letter", orientation="landscape", margins=20)`
 - Figures from image files, image bytes, or matplotlib plots, with numbered captions ("Figure 1", "Table 2") and `ref()` cross-references
 - Math in TeX: inline `math()` and numbered display `equation()`s, including `aligned`, `cases` and matrices — typeset in LaTeX, Markdown (`$...$`, rendered by GitHub), HTML (MathJax, optionally embedded for offline viewing), Word (editable equations), and PDF (matplotlib's mathtext, with a Unicode fallback)
 - Optional section numbering ("1", "1.1") in every format, with `ref()` to sections
@@ -90,6 +94,7 @@ The **[examples site](https://mstojke.github.io/reportsmith/)** shows every exam
 | [Lists and page breaks](https://mstojke.github.io/reportsmith/#lists-and-page-breaks) | Definition and task lists, page breaks, `save()` |
 | [Headers, footers and section numbering](https://mstojke.github.io/reportsmith/#headers-footers-and-section-numbering) | Page numbers, running headers, numbered sections |
 | [Cover page](https://mstojke.github.io/reportsmith/#cover-page) | A title page with a logo, organization and note |
+| [Themes, page setup and Markdown](https://mstojke.github.io/reportsmith/#themes-page-setup-and-markdown) | Brand colours and fonts, landscape Letter pages, Markdown input |
 | [Math](https://mstojke.github.io/reportsmith/#math) | Inline math, numbered equations, references to them |
 | [Translated labels](https://mstojke.github.io/reportsmith/#translated-labels) | A Polish report: captions, TOC and callouts in the report's language |
 | [Merging, metadata and highlighting](https://mstojke.github.io/reportsmith/#merging-metadata-and-highlighting) | Combining reports, themes, syntax highlighting |
@@ -117,7 +122,7 @@ Then open `docs/_build/html/index.html`.
 
 ### `Report(title, author="", date=None, subtitle="", ..., cover=False)`
 
-`date` accepts a string, `datetime.date`, or `datetime.datetime`; it defaults to today. `cover=True` (or `cover=Cover(logo=..., organization=..., note=...)`) puts the title on a cover page of its own. `language="pl"` (and nine other languages) translates the built-in labels; `labels={"figure": "Fig."}` overrides single ones.
+`date` accepts a string, `datetime.date`, or `datetime.datetime`; it defaults to today. `cover=True` (or `cover=Cover(logo=..., organization=..., note=...)`) puts the title on a cover page of its own. `language="pl"` (and nine other languages) translates the built-in labels; `labels={"figure": "Fig."}` overrides single ones. `page=Page(...)` sets the paper size, orientation and margins, and `theme=Theme(...)` the colours and fonts.
 
 Builder methods (all chainable, also available on sections):
 
@@ -129,7 +134,7 @@ Builder methods (all chainable, also available on sections):
 | `quote(content)` | Block quote |
 | `code(source, language="")` | Fenced/`<pre>` code block |
 | `equation(tex, label="")` | Display equation in TeX; labelled equations are numbered and referable with `ref()` |
-| `bullet_list(items)` / `numbered_list(items)` | List; items may be text or a nested `ListElement` |
+| `bullet_list(items)` / `numbered_list(items, start=1)` | List; items may be text or a nested `ListElement` |
 | `definition_list(items)` | `(term, definition)` pairs or a mapping |
 | `task_list(items)` | Checklist of `(done, text)` pairs |
 | `page_break()` | New page in PDF/LaTeX, and when printing HTML |
@@ -139,12 +144,13 @@ Builder methods (all chainable, also available on sections):
 | `image(src, alt="", title="")` | Image (unnumbered; may be a remote URL) |
 | `horizontal_rule()` | Rule |
 | `raw(content, format="both")` | Verbatim content for `"markdown"`, `"html"`, `"latex"`, or `"both"` (Markdown + HTML) |
+| `markdown(text, math=True)` | Content written in Markdown; headings become nested sections |
 | `toc(title=None, depth=3)` | Table of contents for the whole report, titled "Contents" in the report's language unless `title` is given; `depth` 1–5 sets how many heading levels are listed |
 | `callout(kind="note", content=None, title="")` | Callout box (`"note"`, `"tip"`, `"important"`, `"warning"`, `"caution"`); returns the callout, usable as a context manager |
 | `add(element)` | Any pre-built element; a standalone `Section` or `Callout` is re-levelled to fit |
 | `extend(source, label_prefix="")` | Copies of another report's / section's content (or a list of elements), re-levelled; `label_prefix` renames labels and their `ref()`s |
 
-Anywhere text is accepted you may pass a plain string or a list mixing strings with `bold()`, `italic()`, `code()`, `math(tex)`, and `link(text, href)` spans.
+Anywhere text is accepted you may pass a plain string or a list mixing strings with `bold()`, `italic()`, `code()`, `math(tex)`, and `link(text, href)` spans. Text styles and link text can themselves contain spans.
 
 ### Export
 

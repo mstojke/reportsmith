@@ -30,10 +30,11 @@ from ..assets import Assets, path_reference
 from ..colors import to_hex
 from ..equations import tex_to_ascii
 from ..highlight import latex_block, latex_style_defs, require_pygments
-from ..inline import Inline, InlineContent
+from ..inline import Inline, InlineContent, has_span, without_spans
 from ..labels import callout_title, labels_for, toc_title
 from ..numbering import LATEX_PREFIXES, Numbering
-from ..page import segments
+from ..page import Page, segments
+from ..theme import Theme
 
 if TYPE_CHECKING:
     from ..report import Report
@@ -123,6 +124,54 @@ def escape_latex(text: str) -> str:
     return text.translate(_ESCAPE_TABLE)
 
 
+def _page_setup(page: Page) -> str:
+    """geometry settings for a report's page, or nothing for the default one
+    (so ``class_options="letterpaper"`` keeps working)."""
+    options = []
+    if not page.is_default_size:
+        options.append(f"paperwidth={page.width:g}mm, paperheight={page.height:g}mm")
+    if page.margins is not None:
+        top, right, bottom, left = page.box(25)
+        options.append(f"top={top:g}mm, right={right:g}mm, bottom={bottom:g}mm, left={left:g}mm")
+        # Keep the running header and footer on the paper with small margins.
+        options.append(f"headheight=14pt, headsep={max(1.0, min(8.8, top / 2 - 3)):.1f}mm")
+        options.append(f"footskip={min(10.5, bottom * 0.6):.1f}mm")
+    if not options:
+        return ""
+    # Pictures as wide as the text must not end up taller than the page.
+    return (
+        f"\\geometry{{{', '.join(options)}}}\n"
+        "\\setkeys{Gin}{width=\\maxwidth,height=0.8\\textheight,keepaspectratio}\n"
+    )
+
+
+def _theme_setup(theme: Theme) -> str:
+    """Colours and fonts of a report's theme."""
+    out = []
+    if theme.accent is not None:
+        out.append(
+            f"\\definecolor{{rsaccent}}{{HTML}}{{{to_hex(theme.accent)[1:].upper()}}}\n"
+            "\\hypersetup{linkcolor=rsaccent, urlcolor=rsaccent}\n"
+        )
+    if theme.heading_color is not None:
+        # The KOMA-Script classes have their own way to style headings.
+        out.append(
+            f"\\definecolor{{rsheading}}{{HTML}}{{{to_hex(theme.heading_color)[1:].upper()}}}\n"
+            "\\makeatletter\n"
+            "\\@ifundefined{KOMAClassName}{\\usepackage{sectsty}\\allsectionsfont{\\color{rsheading}}}"
+            "{\\addtokomafont{disposition}{\\color{rsheading}}}\n"
+            "\\makeatother\n"
+        )
+    fonts = "".join(
+        f"  \\IfFontExistsTF{{{name}}}{{\\{command}{{{name}}}}}{{}}\n"
+        for name, command in ((theme.font, "setmainfont"), (theme.mono_font, "setmonofont"))
+        if name is not None
+    )
+    if fonts:
+        out.append(f"\\ifPDFTeX\\else\n{fonts}\\fi\n")
+    return "".join(out)
+
+
 def _escape_url(url: str) -> str:
     # Characters that can't survive inside \href are percent-encoded first,
     # then the remaining specials are backslash-escaped.
@@ -173,6 +222,7 @@ class LatexRenderer:
         self._numbering = Numbering(report, section_depth=self._depth)
         self._labels = labels_for(report)
         self._in_callout = 0
+        self._enum_depth = 0
         self._assets = Assets(self.assets_dir, self.assets_url) if self.assets_dir is not None else None
         body = "".join(self._render_element(child) for child in report.children)
         if not self.full_document:
@@ -180,11 +230,15 @@ class LatexRenderer:
         title_page = self._cover(report) if report.cover is not None else "\\maketitle\n"
         options = f"[{self.class_options}]" if self.class_options else ""
         title = escape_latex(report.title)
+        if report.theme.heading_color is not None:
+            title = f"\\textcolor{{rsheading}}{{{title}}}"
         if report.subtitle:
             title += r"\\[0.3em]\large " + escape_latex(report.subtitle)
         parts = [
             f"\\documentclass{options}{{{self.document_class}}}\n",
             DEFAULT_PREAMBLE,
+            _page_setup(report.page),
+            _theme_setup(report.theme),
         ]
         # Depth 0 is unnumbered, but unlike \section* still in bookmarks/ToC.
         parts.append(f"\\setcounter{{secnumdepth}}{{{self._depth}}}\n")
@@ -295,6 +349,8 @@ class LatexRenderer:
         the page after it is numbered 2, as in the PDF and HTML output."""
         cover = report.cover
         assert cover is not None
+        color = "\\color{rsheading}" if report.theme.heading_color is not None else ""
+        rule = "rsaccent" if report.theme.accent is not None else "rsnote"
         out = ["\\begin{titlepage}\n\\centering\n"]
         if cover.logo is not None:
             path = self._image_path(cover.logo, "logo")
@@ -302,12 +358,12 @@ class LatexRenderer:
         if cover.organization:
             out.append(f"\\vspace{{1em}}{{\\large\\bfseries {escape_latex(cover.organization)}\\par}}\n")
         out.append("\\vspace*{\\fill}\n")
-        out.append(f"{{\\Huge\\bfseries {escape_latex(report.title)}\\par}}\n")
+        out.append(f"{{\\Huge\\bfseries{color} {escape_latex(report.title)}\\par}}\n")
         if report.subtitle:
             out.append(f"\\vspace{{1em}}{{\\Large\\color{{black!60}}{escape_latex(report.subtitle)}\\par}}\n")
         meta = [escape_latex(x) for x in (report.author, report.date) if x]
         if meta:
-            out.append("\\vspace{2em}{\\color{rsnote}\\rule{3cm}{1.5pt}}\\par\\vspace{2em}\n")
+            out.append(f"\\vspace{{2em}}{{\\color{{{rule}}}\\rule{{3cm}}{{1.5pt}}}}\\par\\vspace{{2em}}\n")
             out.append("{\\large " + "\\\\[0.5em]\n".join(meta) + "\\par}\n")
         out.append("\\vspace*{\\fill}\n")
         if cover.note:
@@ -372,13 +428,11 @@ class LatexRenderer:
             # in the other formats.
             return f"\\{cmd}*{{{title}}}\n\n"
         target = f"\\label{{sec:{label}}}" if label else ""
-        if not any(isinstance(p, Inline) and p.style == "footnote" for p in parts):
+        if not has_span(parts, "footnote"):
             return f"\\{cmd}{{{title}}}{target}\n\n"
         # A footnote can't go into the TOC or PDF bookmarks, so give the
         # heading a short title without it.
-        short = self._inline(
-            [p for p in parts if not (isinstance(p, Inline) and p.style == "footnote")]
-        )
+        short = self._inline(without_spans(parts, "footnote"))
         return f"\\{cmd}[{{{short}}}]{{{title}}}{target}\n\n"
 
     def _code(self, el: CodeBlock) -> str:
@@ -402,6 +456,11 @@ class LatexRenderer:
     def _list(self, el: ListElement) -> str:
         env = "enumerate" if el.ordered else "itemize"
         out = [f"\\begin{{{env}}}\n"]
+        if el.ordered:
+            self._enum_depth += 1
+            if el.start != 1 and self._enum_depth <= 4:
+                counter = ("i", "ii", "iii", "iv")[self._enum_depth - 1]
+                out.append(f"\\setcounter{{enum{counter}}}{{{el.start - 1}}}\n")
         has_item = False
         for item in el.items:
             if isinstance(item, ListElement):
@@ -417,6 +476,8 @@ class LatexRenderer:
                 # "{}" stops a leading "[" from being read as an item label.
                 out.append(f"\\item{{}} {self._inline(item)}\n")
                 has_item = True
+        if el.ordered:
+            self._enum_depth -= 1
         out.append(f"\\end{{{env}}}\n")
         return "".join(out)
 
@@ -472,7 +533,8 @@ class LatexRenderer:
         return text
 
     def _cell(self, parts: list[InlineContent], align: str) -> str:
-        text = self._inline(parts)
+        # Line breaks are \\newline in a paragraph, but rows of their own here.
+        text = self._inline(parts).replace("\\newline\n", "\n")
         if "\n" not in text:
             return text
         # Multi-line cells become a nested single-column tabular.
@@ -514,7 +576,7 @@ class LatexRenderer:
         return "".join(out)
 
     def _span(self, span: Inline) -> str:
-        text = escape_latex(span.text)
+        text = self._inline(list(span.children)) if span.children else escape_latex(span.text)
         if span.style == "bold":
             return f"\\textbf{{{text}}}"
         if span.style == "italic":
@@ -528,6 +590,8 @@ class LatexRenderer:
             return f"\\texorpdfstring{{\\({span.text}\\)}}{{{bookmark}}}"
         if span.style == "link":
             return f"\\href{{{_escape_url(span.href)}}}{{{text}}}"
+        if span.style == "break":
+            return "\\newline\n"
         if span.style == "strike":
             return f"\\sout{{{text}}}"
         if span.style == "sub":

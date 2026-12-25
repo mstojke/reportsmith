@@ -182,3 +182,23 @@ class TestTableCellFormatting:
         _, runs, _ = self.render([["Plain ", bold("Strong")]], [["x"]])
         assert self.font_of(runs, "Strong") == ["/Helvetica-Bold"]
         assert self.font_of(runs, "Plain") == ["/Helvetica-Bold"]
+
+
+def test_table_after_code_is_not_shaded():
+    from unittest import mock
+
+    from fpdf import FPDF
+
+    r = Report("T")
+    r.code("x")
+    r.table(["a"], [["b"]])
+    fills = []
+    table = FPDF.table
+
+    def spy(pdf, *args, **kwargs):
+        fills.append(pdf.fill_color.colors255)
+        return table(pdf, *args, **kwargs)
+
+    with mock.patch.object(FPDF, "table", spy):
+        r.to_pdf()
+    assert [set(f) for f in fills] == [{255}]

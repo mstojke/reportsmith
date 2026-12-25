@@ -2,14 +2,15 @@
 subscript, superscript, math and footnotes.
 
 Block elements accept either a plain string or a list mixing strings and
-:class:`Inline` objects, so the same content renders correctly in both
-Markdown and HTML.
+:class:`Inline` objects, so the same content renders correctly in every
+format. Styles nest: ``bold(link("docs", "https://..."))``,
+``italic(["see ", bold("this")])``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable, Sequence, Union
+from dataclasses import dataclass, replace
+from typing import Callable, Iterable, Iterator, Sequence, Union
 
 InlineContent = Union[str, "Inline"]
 # What users may pass wherever inline text is expected.
@@ -20,21 +21,90 @@ TextLike = Union[str, "Inline", Sequence[InlineContent]]
 class Inline:
     """A span of text with a style: 'bold', 'italic', 'code', 'link',
     'strike', 'sub', 'sup', 'math' (whose text is TeX), 'footnote' (whose
-    text is the note itself) or 'ref' (whose href is the label it refers to)."""
+    text is the note itself), 'ref' (whose href is the label it refers to) or
+    'break' (a line break).
+
+    ``children`` holds the content of a span with other spans inside it, and
+    is empty for plain text; ``text`` is always the span's plain text."""
 
     style: str
     text: str
     href: str = ""
+    children: tuple[InlineContent, ...] = ()
+
+    @property
+    def content(self) -> tuple[InlineContent, ...]:
+        """What the span contains: its ``children``, or else its text."""
+        return self.children or (self.text,)
 
 
-def bold(text: str) -> Inline:
-    """Bold text span."""
-    return Inline("bold", text)
+#: A line break inside a paragraph (Markdown's hard line break).
+LINE_BREAK = Inline("break", "\n")
 
 
-def italic(text: str) -> Inline:
+def _span(style: str, content: TextLike, href: str = "") -> Inline:
+    parts = normalize(content)
+    if style in ("bold", "italic", "strike"):
+        # Bold inside bold is just bold; repeating it would toggle it off in
+        # formats with paired markers.
+        parts = map_spans(parts, lambda s: list(s.content) if s.style == style else [s])
+    if not any(isinstance(p, Inline) for p in parts):
+        return Inline(style, "".join(str(p) for p in parts), href)
+    text = "".join(
+        p if isinstance(p, str) else p.text
+        for p in parts
+        if not (isinstance(p, Inline) and p.style == "footnote")
+    )
+    return Inline(style, text, href, tuple(parts))
+
+
+def iter_spans(parts: Iterable[InlineContent]) -> Iterator[Inline]:
+    """Every span in inline content, including nested ones."""
+    for part in parts:
+        if isinstance(part, Inline):
+            yield part
+            yield from iter_spans(part.children)
+
+
+def has_span(parts: Iterable[InlineContent], *styles: str) -> bool:
+    """Whether inline content has a span of any of these styles, at any depth."""
+    return any(span.style in styles for span in iter_spans(parts))
+
+
+def map_spans(
+    parts: Iterable[InlineContent], change: Callable[[Inline], list[InlineContent]]
+) -> list[InlineContent]:
+    """Copy inline content, replacing each span by ``change(span)`` (a list,
+    so a span can be dropped or unwrapped). Nested spans are changed first."""
+    out: list[InlineContent] = []
+    for part in parts:
+        if not isinstance(part, Inline):
+            out.append(part)
+            continue
+        if part.children:
+            children = map_spans(part.children, change)
+            if any(isinstance(c, Inline) for c in children):
+                part = replace(part, children=tuple(children))
+            else:  # nothing nested is left: back to plain text
+                part = replace(part, text="".join(map(str, children)), children=())
+        out.extend(change(part))
+    return out
+
+
+def without_spans(parts: Iterable[InlineContent], *styles: str) -> list[InlineContent]:
+    """Inline content with every span of these styles removed."""
+    return map_spans(parts, lambda s: [] if s.style in styles else [s])
+
+
+def bold(text: TextLike) -> Inline:
+    """Bold text span. Like the other text styles, it takes a string,
+    another span, or a list mixing the two."""
+    return _span("bold", text)
+
+
+def italic(text: TextLike) -> Inline:
     """Italic text span."""
-    return Inline("italic", text)
+    return _span("italic", text)
 
 
 def code(text: str) -> Inline:
@@ -42,24 +112,28 @@ def code(text: str) -> Inline:
     return Inline("code", text)
 
 
-def link(text: str, href: str) -> Inline:
-    """Hyperlink span."""
-    return Inline("link", text, href)
+def link(text: TextLike, href: str) -> Inline:
+    """Hyperlink span. Its text can be styled, but can't contain anything
+    that is itself a link: links, ``ref()`` or ``footnote()``."""
+    span = _span("link", text, href)
+    if has_span(span.children, "link", "ref", "footnote"):
+        raise ValueError("A link can't contain another link, ref() or footnote()")
+    return span
 
 
-def strike(text: str) -> Inline:
+def strike(text: TextLike) -> Inline:
     """Strikethrough text span."""
-    return Inline("strike", text)
+    return _span("strike", text)
 
 
-def sub(text: str) -> Inline:
+def sub(text: TextLike) -> Inline:
     """Subscript text span, e.g. the 2 in H2O."""
-    return Inline("sub", text)
+    return _span("sub", text)
 
 
-def sup(text: str) -> Inline:
+def sup(text: TextLike) -> Inline:
     """Superscript text span, e.g. the 2 in m2."""
-    return Inline("sup", text)
+    return _span("sup", text)
 
 
 def math(tex: str) -> Inline:

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import IO, TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence, Union
 
 from .colors import check_color
-from .inline import Inline, InlineContent, TextLike, normalize
+from .inline import Inline, InlineContent, TextLike, map_spans, normalize
 
 if TYPE_CHECKING:
     from .data import Formats, Headers
@@ -70,10 +70,14 @@ class Equation(Element):
 
 
 class ListElement(Element):
-    """Bullet or numbered list. Items may be plain/inline text or nested lists."""
+    """Bullet or numbered list. Items may be plain/inline text or nested lists.
+    ``start`` is the first number of a numbered list."""
 
-    def __init__(self, items: Sequence, ordered: bool = False):
+    def __init__(self, items: Sequence, ordered: bool = False, start: int = 1):
+        if start < 0:
+            raise ValueError(f"A list can't start at {start}")
         self.ordered = ordered
+        self.start = start
         self.items: list = []
         for item in items:
             if isinstance(item, ListElement):
@@ -557,8 +561,9 @@ class Container(Element):
         self.children.append(ListElement(items, ordered=False))
         return self
 
-    def numbered_list(self, items: Sequence) -> "Container":
-        self.children.append(ListElement(items, ordered=True))
+    def numbered_list(self, items: Sequence, start: int = 1) -> "Container":
+        """Add a numbered list, counting from ``start``."""
+        self.children.append(ListElement(items, ordered=True, start=start))
         return self
 
     def definition_list(
@@ -648,6 +653,21 @@ class Container(Element):
     def toc(self, title: Optional[str] = None, depth: int = 3) -> "Container":
         """Add a table of contents for the whole report."""
         self.children.append(TableOfContents(title, depth))
+        return self
+
+    def markdown(self, text: str, math: bool = True) -> "Container":
+        """Add content written in Markdown.
+
+        Headings become nested sections of this container (plain headings in
+        a callout), and everything else the matching element: paragraphs,
+        lists, task lists, tables, code blocks, quotes, GitHub alerts,
+        images, footnotes, rules, and ``$...$`` / ``$$...$$`` math
+        (``math=False`` keeps dollar signs as text). HTML tags are shown as
+        text, not passed through; use :meth:`raw` for those.
+        """
+        from .reader import add_markdown
+
+        add_markdown(self, text, math=math)
         return self
 
     def callout(
@@ -762,11 +782,9 @@ def _prefix_labels(element: Element, prefix: str) -> None:
     """Prefix figure/table labels, and the refs to them, in a subtree."""
 
     def fix(parts: list) -> list:
-        return [
-            Inline(p.style, p.text, prefix + p.href)
-            if isinstance(p, Inline) and p.style == "ref" else p
-            for p in parts
-        ]
+        return map_spans(
+            parts, lambda s: [Inline("ref", s.text, prefix + s.href) if s.style == "ref" else s]
+        )
 
     if isinstance(element, (Figure, Table, Section, Equation)) and element.label:
         element.label = prefix + element.label

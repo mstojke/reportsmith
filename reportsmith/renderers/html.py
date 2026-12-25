@@ -30,12 +30,13 @@ from ..elements import (
     TableOfContents,
 )
 from ..assets import data_uri, path_reference
-from ..colors import BACKGROUND_COLORS, DARK_BACKGROUND_COLORS, DARK_TEXT_COLORS, TEXT_COLORS
+from ..colors import BACKGROUND_COLORS, DARK_BACKGROUND_COLORS, DARK_TEXT_COLORS, TEXT_COLORS, for_dark, to_hex
 from ..highlight import html_css as highlight_css, html_spans, require_pygments
-from ..inline import Inline, InlineContent
+from ..inline import Inline, InlineContent, has_span, map_spans
 from ..labels import callout_title, labels_for, toc_title
 from ..numbering import HTML_PREFIXES, Numbering, iter_elements
 from ..page import segments
+from ..theme import Theme
 from ..toc import TocEntry, build_tree, collect_entries, find_tocs, heading_anchors
 
 if TYPE_CHECKING:
@@ -160,12 +161,42 @@ _PRINT_CSS = (
 
 THEMES = ("auto", "light", "dark")
 
+_FONT_STACK = '-apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
 
-def theme_css(theme: str = "auto") -> str:
+
+def brand_css(brand: Theme, theme: str = "auto") -> str:
+    """Rules that apply a report's :class:`~reportsmith.Theme` on top of the
+    default stylesheet in the given colour theme."""
+
+    def variables(dark: bool) -> str:
+        out = ""
+        for name, value in (("accent", brand.accent), ("heading", brand.heading_color)):
+            if value is not None:
+                out += f" --{name}: {for_dark(value) if dark else to_hex(value)};"
+        return out
+
+    css = ""
+    if variables(False):
+        css += f":root {{{variables(theme == 'dark')} }}\n"
+        if theme == "auto":
+            css += f"@media (prefers-color-scheme: dark) {{ :root {{{variables(True)} }} }}\n"
+        if theme != "light":  # printing always uses the light colours
+            css += f"@media print {{ :root {{{variables(False)} }} }}\n"
+    if brand.heading_color is not None:
+        css += "h1, h2, h3, h4, h5, h6 { color: var(--heading); }\n"
+    if brand.font is not None:
+        css += f"body {{ font-family: {_css_string(brand.font)}, {_FONT_STACK}; }}\n"
+    if brand.mono_font is not None:
+        css += f"code, pre {{ font-family: {_css_string(brand.mono_font)}, monospace; }}\n"
+    return css
+
+
+def theme_css(theme: str = "auto", brand: Optional[Theme] = None) -> str:
     """The default stylesheet for a colour theme.
 
     ``"auto"`` follows the reader's light/dark preference
     (``prefers-color-scheme``); ``"light"`` and ``"dark"`` are fixed.
+    ``brand`` adds a report's :class:`~reportsmith.Theme`.
     """
     if theme not in THEMES:
         raise ValueError(f"theme must be one of {', '.join(map(repr, THEMES))}, got {theme!r}")
@@ -177,13 +208,7 @@ def theme_css(theme: str = "auto") -> str:
         )
     else:
         root = ":root {\n" + (_LIGHT_VARS if theme == "light" else _DARK_VARS) + "}\n"
-    return root + _BASE_CSS + _PRINT_CSS
-
-
-_BOX_STYLE = (
-    'font: 9pt -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; '
-    "color: #6b7280;"
-)
+    return root + _BASE_CSS + _PRINT_CSS + (brand_css(brand, theme) if brand is not None else "")
 
 
 def _css_string(text: str) -> str:
@@ -193,11 +218,15 @@ def _css_string(text: str) -> str:
 
 
 def page_css(report: "Report") -> str:
-    """``@page`` rules for the report's running header and footer.
+    """``@page`` rules: the paper size and margins, when the report sets
+    them, and its running header and footer.
 
     Margin boxes print in Chromium-based browsers and paged-media tools
     (WeasyPrint, Paged.js, Prince); other browsers ignore them.
     """
+    page = report.page
+    family = f"{_css_string(report.theme.font)}, " if report.theme.font else ""
+    box_style = f"font: 9pt {family}{_FONT_STACK}; color: #6b7280;"
     boxes = []
     for band, edge in ((report.header, "top"), (report.footer, "bottom")):
         if band is None:
@@ -209,10 +238,17 @@ def page_css(report: "Report") -> str:
                 {"page": "counter(page)", "pages": "counter(pages)"}.get(kind) or _css_string(value)
                 for kind, value in segments(text, report)
             )
-            boxes.append(f"  @{edge}-{position} {{ content: {content}; {_BOX_STYLE} }}\n")
-    if not boxes:
+            boxes.append(f"  @{edge}-{position} {{ content: {content}; {box_style} }}\n")
+    margins = page.box(20, 18)
+    size = "" if page.is_default_size else f"  size: {page.width:g}mm {page.height:g}mm;\n"
+    if not (boxes or size or page.margins is not None):
         return ""
-    css = "@page {\n  margin: 20mm 18mm;\n" + "".join(boxes) + "}\n"
+    edge_css = "20mm 18mm" if page.margins is None else " ".join(f"{m:g}mm" for m in margins)
+    css = f"@page {{\n{size}  margin: {edge_css};\n" + "".join(boxes) + "}\n"
+    if size:
+        # A picture as wide as a landscape page can be taller than it.
+        room = page.height - margins[0] - margins[2]
+        css += f"@media print {{ img {{ max-height: {room * 0.85:.0f}mm; object-fit: contain; }} }}\n"
     # The first page has the title block instead of a header; a cover
     # page has neither header nor footer.
     edges = ("top", "bottom") if report.cover is not None else ("top",) if report.header is not None else ()
@@ -298,7 +334,7 @@ def has_math(report: "Report") -> bool:
         if isinstance(el, Equation):
             return True
         for parts in _inline_lists(el):
-            if any(isinstance(p, Inline) and p.style == "math" for p in parts):
+            if has_span(parts, "math"):
                 return True
     return False
 
@@ -348,6 +384,8 @@ class HtmlRenderer:
         self.full_document = full_document
         self.mathjax = mathjax
         self.css = theme_css(theme) if css is None else css
+        # The report's theme styles the built-in stylesheet, not a custom one.
+        self._brand_theme = theme if css is None else None
         self.highlight = highlight
         if highlight:
             require_pygments()
@@ -371,6 +409,7 @@ class HtmlRenderer:
             for name, value in meta
             if value
         )
+        brand = brand_css(report.theme, self._brand_theme) if self._brand_theme is not None else ""
         return (
             "<!DOCTYPE html>\n"
             f'<html lang="{escape(report.language, quote=True)}">\n<head>\n'
@@ -378,7 +417,7 @@ class HtmlRenderer:
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             f"{meta_tags}"
             f"<title>{escape(report.title)}</title>\n"
-            f"<style>\n{self.css}{page_css(report)}</style>\n"
+            f"<style>\n{self.css}{brand}{page_css(report)}</style>\n"
             f"{self._math_scripts(report)}"
             "</head>\n<body>\n"
             f"{body}"
@@ -556,11 +595,9 @@ class HtmlRenderer:
                 anchor = escape(self._anchors[id(entry.element)], quote=True)
                 # Links can't nest inside the entry's own <a>; keep their
                 # text. Footnote markers belong to the heading, not the TOC.
-                parts = [
-                    p.text if isinstance(p, Inline) and p.style == "link" else p
-                    for p in entry.parts
-                    if not (isinstance(p, Inline) and p.style == "footnote")
-                ]
+                parts = map_spans(entry.parts, lambda s: (
+                    [] if s.style == "footnote" else list(s.content) if s.style == "link" else [s]
+                ))
                 number = f'<span class="section-number">{entry.number}</span> ' if entry.number else ""
                 out.append(f'<li><a href="#{anchor}">{number}{self._inline(parts)}</a>')
                 if entry.children:
@@ -577,7 +614,8 @@ class HtmlRenderer:
 
     def _list(self, el: ListElement) -> str:
         tag = "ol" if el.ordered else "ul"
-        out = [f"<{tag}>\n"]
+        start = f' start="{el.start}"' if el.ordered and el.start != 1 else ""
+        out = [f"<{tag}{start}>\n"]
         for item in el.items:
             if isinstance(item, ListElement):
                 # Nested list lives inside the preceding <li> per HTML spec;
@@ -672,7 +710,7 @@ class HtmlRenderer:
         return "".join(out)
 
     def _span(self, span: Inline) -> str:
-        text = escape(span.text)
+        text = self._inline(list(span.children)) if span.children else escape(span.text)
         if span.style == "bold":
             return f"<strong>{text}</strong>"
         if span.style == "italic":
@@ -683,6 +721,8 @@ class HtmlRenderer:
             return f'<span class="math">\\({text}\\)</span>'
         if span.style == "link":
             return f'<a href="{escape(span.href, quote=True)}">{text}</a>'
+        if span.style == "break":
+            return "<br>\n"
         if span.style == "strike":
             return f"<del>{text}</del>"
         if span.style in ("sub", "sup"):

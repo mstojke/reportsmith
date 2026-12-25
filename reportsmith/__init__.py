@@ -39,6 +39,8 @@ from .elements import (
     TableOfContents,
 )
 from .cover import Cover
+from .page import Page
+from .theme import Theme
 from .report import Report
 from .renderers.markdown import MarkdownRenderer
 from .renderers.html import HtmlRenderer
@@ -51,6 +53,8 @@ __version__ = "0.9.0"
 __all__ = [
     "Report",
     "Cover",
+    "Page",
+    "Theme",
     "Section",
     "Heading",
     "Paragraph",

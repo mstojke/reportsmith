@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Iterator, Union
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Union
 
 from .elements import Container, Heading, Section, TableOfContents
 from .inline import Inline, InlineContent
@@ -26,17 +26,23 @@ class TocEntry:
     number: str = ""  # "2.1" when sections are numbered
 
 
-def plain_text(parts: list[InlineContent]) -> str:
+def plain_text(parts: Iterable[InlineContent]) -> str:
     """Text of inline content; footnotes are dropped, since a footnote's
     text is the note rather than part of the sentence, and math is
     approximated in Unicode."""
     from .equations import tex_to_unicode
 
-    return "".join(
-        (tex_to_unicode(p.text) if p.style == "math" else p.text) if isinstance(p, Inline) else str(p)
-        for p in parts
-        if not (isinstance(p, Inline) and p.style == "footnote")
-    )
+    out = []
+    for p in parts:
+        if not isinstance(p, Inline):
+            out.append(str(p))
+        elif p.children:
+            out.append(plain_text(p.children))
+        elif p.style == "math":
+            out.append(tex_to_unicode(p.text))
+        elif p.style != "footnote":
+            out.append(p.text)
+    return "".join(out)
 
 
 def iter_headings(container: Container) -> Iterator[Union[Section, Heading]]:

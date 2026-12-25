@@ -28,7 +28,7 @@ from ..elements import (
     TableOfContents,
 )
 from ..assets import Assets, data_uri, path_reference
-from ..inline import Inline, InlineContent
+from ..inline import Inline, InlineContent, has_span
 from ..labels import labels_for, toc_title
 from ..numbering import Numbering
 from ..toc import TocEntry, build_tree, collect_entries, heading_anchors, plain_text
@@ -236,14 +236,14 @@ class MarkdownRenderer:
     def _term(self, parts: list[InlineContent]) -> str:
         text = self._inline(parts)
         # Bolding a term that already contains bold would break the markers.
-        if any(isinstance(p, Inline) and p.style == "bold" for p in parts):
+        if has_span(parts, "bold"):
             return text
         return f"**{text}**"
 
     def _list_lines(self, el: ListElement, indent: int) -> list[str]:
         lines: list[str] = []
         pad = "  " * indent
-        counter = 0
+        counter = el.start - 1
         for item in el.items:
             if isinstance(item, ListElement):
                 lines.extend(self._list_lines(item, indent + 1))
@@ -256,12 +256,12 @@ class MarkdownRenderer:
     def _table(self, el: Table) -> str:
         def cell(parts: list[InlineContent]) -> str:
             # Pipes break table syntax; newlines become <br> inside cells.
-            return self._inline(parts).replace("|", "\\|").replace("\n", "<br>")
+            return self._inline(parts).replace("|", "\\|").replace("  \n", "\n").replace("\n", "<br>")
 
         def styled(parts: list[InlineContent], bold: bool) -> str:
             # Markdown can show bold, but not colours or backgrounds.
             text = cell(parts)
-            return self._term(parts).replace("|", "\\|").replace("\n", "<br>") if bold and text else text
+            return self._term(parts).replace("|", "\\|").replace("  \n", "\n").replace("\n", "<br>") if bold and text else text
 
         lines = ["| " + " | ".join(cell(h) for h in el.headers) + " |"]
         lines.append("| " + " | ".join(_ALIGN_MARKERS[a] for a in el.align) + " |")
@@ -289,21 +289,25 @@ class MarkdownRenderer:
         return "".join(out)
 
     def _span(self, span: Inline) -> str:
+        text = self._inline(list(span.content))
         if span.style == "bold":
-            return f"**{span.text}**"
+            return f"**{text}**"
         if span.style == "italic":
-            return f"*{span.text}*"
+            return f"*{text}*"
         if span.style == "code":
             return f"`{span.text}`"
         if span.style == "math":
             return f"${span.text}$"
         if span.style == "link":
-            return f"[{span.text}]({span.href})"
+            return f"[{text}]({span.href})"
         if span.style == "strike":
-            return f"~~{span.text}~~"
+            return f"~~{text}~~"
         if span.style in ("sub", "sup"):
             # No Markdown syntax; GitHub and most renderers accept the tags.
-            return f"<{span.style}>{escape(span.text, quote=False)}</{span.style}>"
+            inner = text if span.children else escape(span.text, quote=False)
+            return f"<{span.style}>{inner}</{span.style}>"
+        if span.style == "break":
+            return "  \n"
         if span.style == "ref":
             return self._numbering.ref_text(span.href, span.text)
         if span.style == "footnote":

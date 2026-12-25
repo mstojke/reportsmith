@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Nested inline styles: `bold()`, `italic()`, `strike()`, `sub()`, `sup()`
+  and the text of `link()` take other spans, or a list mixing them with
+  strings, so bold links and bold italic work in every format. A link can't
+  contain another link, `ref()` or `footnote()`. (In PDF table cells a link's
+  text has one style throughout.)
+- Page setup: `Report(page=Page(size, orientation, margins))`, or just a size
+  name (`page="letter"`), for PDF, Word, LaTeX and printed HTML. Sizes are
+  A3, A4, A5, Letter, Legal, Tabloid or `(width, height)` in millimetres.
+- Themes: `Report(theme=Theme(accent, heading_color, font, mono_font))`
+  applies one set of colours and fonts to HTML, LaTeX, PDF and Word. PDF
+  export finds installed TrueType fonts by family name, and warns when there
+  is none. `theme_css(theme, brand)` gives the HTML stylesheet with a theme.
+- Markdown input: `markdown(text)` on reports, sections and callouts turns
+  Markdown into elements, with headings as nested sections. It reads GitHub's
+  tables, task lists, alerts, footnotes and math too, and needs no extra
+  packages.
+- `numbered_list(items, start=...)` counts from another number.
+- `examples/theme_example.py`, on the examples site and compiled by the CI
+  LaTeX job.
+
+### Changed
+
+- Figures that would be taller than the page are scaled down to fit it in PDF
+  and Word, instead of running off it.
+
+### Fixed
+
+- PDF: a table after a code block no longer takes on its grey background.
+
 ## [0.9.0] - 2026-11-06
 
 ### Added
