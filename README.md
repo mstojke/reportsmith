@@ -13,15 +13,15 @@ A small, dependency-free Python library for building reports programmatically an
 - Fluent builder API with chainable methods and nested sections (`with report.section(...)`)
 - Table of contents in every format: linked lists in Markdown/HTML, `\tableofcontents` in LaTeX, clickable entries with page numbers in PDF
 - Tables straight from data: lists of dicts, CSV files, or pandas DataFrames, with number formatting, missing-value placeholders, and automatic right-alignment of numeric columns
-- Table styling: column widths, striped rows, a totals footer, and coloured / bold cells (`Cell(...)`, or `styles=` rules for data tables)
+- Table styling: column widths, striped rows, a totals footer, merged cells and grouped headers, and coloured / bold cells (`Cell(...)`, or `styles=` rules for data tables)
 - Elements: headings, paragraphs, tables (with alignment and captions), bullet/numbered lists (nestable), definition lists, task lists, page breaks, code blocks, block quotes, images, horizontal rules, and format-specific raw passthrough
 - Inline formatting helpers: `bold()`, `italic()`, `code()`, `link()`, `strike()`, `sub()`, `sup()`, `math()`, and numbered `footnote()`s — rendered natively in every format
 - Inline styles nest: `bold(link("docs", url))`, `italic(["see ", bold("this")])`
-- Markdown input: `report.markdown(text)` turns Markdown into sections, lists, tables, callouts and more, for any output format
+- Markdown input: `report.markdown(text)` turns Markdown into sections, lists, tables, callouts and more, for any output format, with captions, labels and references as in Pandoc
 - Command line tool: `reportsmith build report.md -o report.pdf`
 - One `Theme(accent=..., heading_color=..., font=...)` for HTML, LaTeX, PDF and Word
-- Page setup: `Page(size="letter", orientation="landscape", margins=20)`
-- Figures from image files, image bytes, or matplotlib plots, with numbered captions ("Figure 1", "Table 2") and `ref()` cross-references
+- Page setup: `Page(size="letter", orientation="landscape", margins=20)`, and landscape sections in portrait reports
+- Figures from image files, image bytes, or matplotlib plots, with numbered captions ("Figure 1", "Table 2") and `ref()` cross-references; lists of figures and tables
 - Math in TeX: inline `math()` and numbered display `equation()`s, including `aligned`, `cases` and matrices — typeset in LaTeX, Markdown (`$...$`, rendered by GitHub), HTML (MathJax, optionally embedded for offline viewing), Word (editable equations), and PDF (matplotlib's mathtext, with a Unicode fallback)
 - Optional section numbering ("1", "1.1") in every format, with `ref()` to sections
 - Running page headers and footers with page numbers ("Page 3 of 12") in PDF, LaTeX, and printed HTML
@@ -145,7 +145,7 @@ Builder methods (all chainable, also available on sections):
 
 | Method | Adds |
 | --- | --- |
-| `section(title, label="")` | Nested section; heading level tracks nesting depth. Usable as a context manager; `label` makes it referable with `ref()`. |
+| `section(title, label="", landscape=False)` | Nested section; heading level tracks nesting depth. Usable as a context manager; `label` makes it referable with `ref()`; `landscape=True` puts it on landscape pages. |
 | `heading(text, level=None)` | Explicit heading (level defaults to the container's depth + 1) |
 | `paragraph(content)` | Paragraph |
 | `quote(content)` | Block quote |
@@ -155,7 +155,7 @@ Builder methods (all chainable, also available on sections):
 | `definition_list(items)` | `(term, definition)` pairs or a mapping |
 | `task_list(items)` | Checklist of `(done, text)` pairs |
 | `page_break()` | New page in PDF/LaTeX, and when printing HTML |
-| `table(headers, rows, caption="", align=None, label="", widths=None, striped=False, footer=None)` | Table; `align` entries are `"left"`, `"center"`, `"right"`; captioned tables are numbered; cells may be `Cell(..., color=, background=, bold=)` |
+| `table(headers, rows, caption="", align=None, label="", widths=None, striped=False, footer=None, header_groups=None)` | Table; `align` entries are `"left"`, `"center"`, `"right"`; captioned tables are numbered; cells may be `Cell(..., color=, background=, bold=, colspan=, rowspan=)` |
 | `table_from_records(records)` / `table_from_csv(source)` / `table_from_dataframe(df)` | Table built from data; options `columns`, `headers`, `formats`, `missing`, `align`, `caption` |
 | `figure(source, caption="", alt="", label="", width=None)` | Figure from an image path, image bytes, or a plot; captioned figures are numbered |
 | `image(src, alt="", title="")` | Image (unnumbered; may be a remote URL) |
@@ -163,6 +163,7 @@ Builder methods (all chainable, also available on sections):
 | `raw(content, format="both")` | Verbatim content for `"markdown"`, `"html"`, `"latex"`, or `"both"` (Markdown + HTML) |
 | `markdown(text, math=True)` | Content written in Markdown; headings become nested sections |
 | `toc(title=None, depth=3)` | Table of contents for the whole report, titled "Contents" in the report's language unless `title` is given; `depth` 1–5 sets how many heading levels are listed |
+| `list_of_figures(title=None)` / `list_of_tables(title=None)` | List of all captioned figures or tables |
 | `callout(kind="note", content=None, title="")` | Callout box (`"note"`, `"tip"`, `"important"`, `"warning"`, `"caution"`); returns the callout, usable as a context manager |
 | `add(element)` | Any pre-built element; a standalone `Section` or `Callout` is re-levelled to fit |
 | `extend(source, label_prefix="")` | Copies of another report's / section's content (or a list of elements), re-levelled; `label_prefix` renames labels and their `ref()`s |

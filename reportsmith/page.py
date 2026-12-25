@@ -104,6 +104,15 @@ class Page:
         return self.dimensions[1]
 
     @property
+    def is_portrait(self) -> bool:
+        return self.width < self.height
+
+    @property
+    def turned(self) -> "Page":
+        """This page turned sideways, with the same margins on each side."""
+        return Page((self.height, self.width), margins=self.margins)
+
+    @property
     def is_default_size(self) -> bool:
         """Whether this is portrait A4, which every format uses by default."""
         return self.dimensions == PAGE_SIZES["a4"]

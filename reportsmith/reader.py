@@ -1,7 +1,9 @@
 """Reads Markdown into report elements, for ``report.markdown(...)``.
 
 Covers CommonMark's everyday syntax and GitHub's additions (tables, task
-lists, strikethrough, alerts, footnotes, math). What a report has no element
+lists, strikethrough, alerts, footnotes, math), and Pandoc's way to caption,
+label and refer to things: ``![Sales](sales.png){#fig:sales}``,
+``Table: Sales {#tbl:sales}``, ``[@fig:sales]``. What a report has no element
 for is simplified rather than lost: see :func:`add_markdown`.
 """
 
@@ -20,6 +22,7 @@ from .elements import (
     Container,
     Element,
     Equation,
+    Figure,
     HorizontalRule,
     Image,
     ListElement,
@@ -41,6 +44,7 @@ from .inline import (
     link,
     map_spans,
     math,
+    ref,
     strike,
     sub,
     sup,
@@ -62,6 +66,13 @@ _NOTE_DEF = re.compile(r" {0,3}\[\^([^\]\s]+)\]:[ \t]*(.*)")
 _TABLE_RULE = re.compile(r" {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*")
 _COMMENT = re.compile(r" {0,3}<!--")
 _PAGE_BREAK = re.compile(r'[ \t]*<div style="(?:break|page-break)-after: ?(?:page|always);?"></div>[ \t]*')
+# {#label .class key=value}, at the end of a heading, image, caption or equation
+_ATTRIBUTES = re.compile(
+    r"""(?<![ \t])[ \t]*\{[ \t]*((?:(?:\#[A-Za-z0-9][\w.:-]*|\.[A-Za-z][\w-]*|[A-Za-z][\w-]*=(?:"[^"{}]*"|'[^'{}]*'|[^\s"'{}]+))(?=[ \t}])[ \t]*)+)\}[ \t]*$""",
+    re.ASCII,
+)
+_ATTRIBUTE = re.compile(r"""#([^\s]+)|\.([\w-]+)|([\w-]+)=(?:"([^"]*)"|'([^']*)'|(\S+))""")
+_TABLE_CAPTION = re.compile(r" {0,3}(?:[Tt]able)?:[ \t]+(\S.*)")
 _TAG = re.compile(r"\\tag\{[^{}]*\}\s*$")
 
 
@@ -73,6 +84,9 @@ class _Block:
     ordered: bool = False
     children: list[Any] = field(default_factory=list)  # blocks; or a list's items; or table rows
     align: list[str] = field(default_factory=list)
+    label: str = ""  # for references
+    options: dict[str, str] = field(default_factory=dict)  # other attributes; classes are ".name"
+    caption: str = ""  # of a table
 
 
 # -- blocks ------------------------------------------------------------------
@@ -86,6 +100,26 @@ class _Parser:
         self.math = use_math
         self.links: dict[str, str] = {}
         self.notes: dict[str, str] = {}
+        self.labels: set[str] = set()
+
+    def _attributes(self, text: str) -> tuple[str, str, dict[str, str]]:
+        """Split ``{#label .class key=value}`` off the end of some text."""
+        match = _ATTRIBUTES.search(text)
+        if match is None or text[:match.start()].endswith("\\"):
+            return text, "", {}
+        label, options = "", {}
+        for name, css_class, key, *values in _ATTRIBUTE.findall(match.group(1)):
+            if name:
+                label = name
+            else:
+                options[f".{css_class}" if css_class else key.lower()] = "".join(values)
+        if label:
+            self.labels.add(label)
+        return text[:match.start()], label, options
+
+    def _heading(self, text: str, level: int) -> _Block:
+        text, label, options = self._attributes(text)
+        return _Block("heading", text, level=level, label=label, options=options)
 
     def parse(self, lines: list[str], depth: int = 0) -> list[_Block]:
         blocks: list[_Block] = []
@@ -93,7 +127,13 @@ class _Parser:
 
         def flush() -> None:
             if paragraph:
-                blocks.append(_Block("paragraph", "\n".join(paragraph)))
+                text = "\n".join(paragraph)
+                image, label, options = self._attributes(text) if text.startswith("![") else ("", "", {})
+                if label or options:
+                    # The source is kept, in case it is more than one image.
+                    blocks.append(_Block("figure", image, children=[text], label=label, options=options))
+                else:
+                    blocks.append(_Block("paragraph", text))
                 paragraph.clear()
 
         i = 0
@@ -108,7 +148,7 @@ class _Parser:
                 if match:
                     text = "\n".join(paragraph)
                     paragraph.clear()
-                    blocks.append(_Block("heading", text, level=1 if match.group(1)[0] == "=" else 2))
+                    blocks.append(self._heading(text, 1 if match.group(1)[0] == "=" else 2))
                     i += 1
                     continue
             elif line.startswith("    "):
@@ -160,7 +200,7 @@ class _Parser:
         match = _HEADING.fullmatch(line)
         if match:
             flush()
-            blocks.append(_Block("heading", match.group(2) or "", level=len(match.group(1))))
+            blocks.append(self._heading(match.group(2) or "", len(match.group(1))))
             return i + 1
         match = _FENCE.fullmatch(line)
         if match and not (match.group(2)[0] == "`" and "`" in match.group(3)):
@@ -216,8 +256,7 @@ class _Parser:
                 return self._list(lines, i, depth, blocks)
         return None
 
-    @staticmethod
-    def _math(lines: list[str], i: int, blocks: list[_Block], flush: Any) -> Optional[int]:
+    def _math(self, lines: list[str], i: int, blocks: list[_Block], flush: Any) -> Optional[int]:
         text = lines[i].strip()[2:]
         j = i
         while "$$" not in text:
@@ -226,10 +265,11 @@ class _Parser:
                 return None
             text += "\n" + lines[j]
         tex, rest = text.split("$$", 1)
+        rest, label, _ = self._attributes(rest)
         if rest.strip() or not tex.strip():
             return None
         flush()
-        blocks.append(_Block("math", tex))
+        blocks.append(_Block("math", tex, label=label))
         return j + 1
 
     def _quote(self, lines: list[str], i: int, depth: int, blocks: list[_Block]) -> int:
@@ -304,8 +344,7 @@ class _Parser:
         blocks.append(out)
         return i
 
-    @staticmethod
-    def _table(lines: list[str], i: int, blocks: list[_Block], flush: Any) -> Optional[int]:
+    def _table(self, lines: list[str], i: int, blocks: list[_Block], flush: Any) -> Optional[int]:
         headers = _cells(lines[i])
         rules = _cells(lines[i + 1])
         if len(headers) != len(rules):
@@ -321,7 +360,27 @@ class _Parser:
             cells = _cells(lines[i])[:len(headers)]
             rows.append(cells + [""] * (len(headers) - len(cells)))
             i += 1
-        blocks.append(_Block("table", children=rows, align=align))
+        table = _Block("table", children=rows, align=align)
+        # A caption: "Table: Sales" or ": Sales" after the table, or a
+        # paragraph starting "Table:" before it.
+        j = i
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        match = _TABLE_CAPTION.fullmatch(lines[j]) if j < len(lines) else None
+        caption = ""
+        if match:
+            caption = match.group(1)
+            i = j + 1
+            while i < len(lines) and lines[i].strip() and not self._interrupts(lines, i):
+                caption += " " + lines[i].strip()
+                i += 1
+        elif blocks and blocks[-1].kind == "paragraph" and blocks[-1].text.lower().startswith("table:"):
+            match = _TABLE_CAPTION.fullmatch(blocks[-1].text.replace("\n", " "))
+            if match:
+                caption = match.group(1)
+                blocks.pop()
+        table.caption, table.label, table.options = self._attributes(caption)
+        blocks.append(table)
         return i
 
 
@@ -375,6 +434,9 @@ _ENTITY = re.compile(r"&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,
 # As in Pandoc: no space inside the dollars, and no digit after the closing
 # one, so "$5 and $10" is money.
 _MATH = re.compile(r"\$(?=[^\s$])((?:\\.|[^\\$])*?)(?<=\S)\$(?!\d)", re.DOTALL)
+_REFS = re.compile(r"\[(@[A-Za-z0-9][\w.:-]*(?:\s*;\s*@[A-Za-z0-9][\w.:-]*)*)\]", re.ASCII)
+_REF = re.compile(r"@([A-Za-z0-9](?:[\w.:-]*\w)?)", re.ASCII)
+_REF_PREFIXES = ("fig:", "tbl:", "tab:", "sec:", "eq:")
 _BREAK = re.compile(r"(?: {2,}|\\)\n *")
 _NOTE_REF = re.compile(r"\[\^([^\]\s]+)\]")
 _DESTINATION = re.compile(
@@ -382,10 +444,14 @@ _DESTINATION = re.compile(
     r"(?:\s+(?:\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)'))?\s*\)"
 )
 _LABEL = re.compile(r"\[([^\[\]]*)\]")
-_SPECIAL = re.compile(r"[\\`<&$\[\]!*_~\n ]|h(?=ttps?://)")
+_SPECIAL = re.compile(r"[\\`<&$\[\]!*_~@\n ]|h(?=ttps?://)")
 _SAFE_SCHEMES = ("http", "https", "mailto", "tel", "ftp")
+_REMOTE = re.compile(r"(?:https?:)?//|data:", re.IGNORECASE)
 _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
 _STYLES = {"*": (italic, bold), "_": (italic, bold), "~": (strike, strike)}
+
+
+_NO_LABELS: set[str] = set()
 
 
 class _Inliner:
@@ -393,6 +459,7 @@ class _Inliner:
         self.links = parser.links
         self.notes = parser.notes
         self.math = parser.math
+        self.labels = parser.labels
 
     def parse(self, text: str) -> list[InlineContent]:
         return _emphasis(self._nodes(text.strip()))
@@ -471,6 +538,12 @@ class _Inliner:
                 url = _trim_url(match.group())
                 nodes.append(link(url, url))
                 return i + len(url)
+        elif char == "@":
+            # "@fig:sales" without brackets, if there is such a label.
+            match = _REF.match(text, i)
+            if match and match.group(1) in self.labels and not (i and text[i - 1].isalnum()):
+                nodes.append(ref(match.group(1)))
+                return match.end()
         elif char in "*_~":
             j = i
             while j < len(text) and text[j] == char:
@@ -487,6 +560,17 @@ class _Inliner:
             if match and match.group(1).casefold() in self.notes:
                 nodes.append(footnote(self._note(self.notes[match.group(1).casefold()])))
                 return match.end()
+            match = _REFS.match(text, i)
+            if match and not text.startswith("(", match.end()):
+                labels = [label.strip()[1:] for label in match.group(1).split(";")]
+                # Other "[@name]"s are left alone: they may be citations.
+                if self.labels is not _NO_LABELS and all(
+                    x in self.labels or x.startswith(_REF_PREFIXES) for x in labels
+                ):
+                    for n, label in enumerate(labels):
+                        nodes.extend([", "] if n else [])
+                        nodes.append(ref(label))
+                    return match.end()
             brackets.append(len(nodes))
             nodes.append(_Bracket(image=False))
             return i + 1
@@ -512,7 +596,12 @@ class _Inliner:
         if bracket.image:
             nodes[start:] = [_Image("image", _text(content), url, title=title)]
         else:
-            nodes[start:] = _link(content, url)
+            if url.startswith("#") and (url[1:] in self.labels or url[1:].startswith(_REF_PREFIXES)) and (
+                self.labels is not _NO_LABELS
+            ):  # [the chart](#fig:sales)
+                nodes[start:] = [ref(url[1:], _text(content).strip())]
+            else:
+                nodes[start:] = _link(content, url)
             for n in brackets:  # links don't nest: outer brackets are text
                 node = nodes[n]
                 if isinstance(node, _Bracket) and not node.image:
@@ -539,10 +628,11 @@ class _Inliner:
     def _note(self, text: str) -> str:
         """A footnote's text: plain, with its links spelled out."""
         notes, self.notes = self.notes, {}  # notes can't refer to notes
+        labels, self.labels = self.labels, _NO_LABELS  # ... or anything else
         try:
             parts = self.parse(text)
         finally:
-            self.notes = notes
+            self.notes, self.labels = notes, labels
         return _text(map_spans(parts, lambda s: (
             [s.text if s.text == s.href else f"{s.text} ({s.href})"] if s.style == "link" else [s]
         )))
@@ -633,7 +723,8 @@ def _link(content: list[InlineContent], url: str) -> list[_Node]:
         [] if s.style == "footnote" else list(s.content) if s.style == "link" else [s]
     ))
     scheme = _SCHEME.match(url)
-    if not url or url.startswith("#") or (scheme and scheme.group(1).lower() not in _SAFE_SCHEMES):
+    has_ref = any(s.style == "ref" for s in iter_spans(content))  # already a link
+    if not url or url.startswith("#") or has_ref or (scheme and scheme.group(1).lower() not in _SAFE_SCHEMES):
         return [*content, *notes]
     return [link(content or [url], url), *notes]
 
@@ -708,6 +799,27 @@ class _Builder:
                 return Image(image.href, image.text, image.title)
         return Paragraph(self.text(source))
 
+    def plain(self, source: str) -> str:
+        """Captions are plain text."""
+        return " ".join(plain_text(self.text(source)).split())
+
+    def figure(self, block: _Block) -> Element:
+        """An image with attributes: a numbered figure. Its caption is the
+        title if it has one, else the description."""
+        image = self.paragraph(block.text)
+        if not isinstance(image, Image):
+            return Paragraph(self.text(block.children[0]))
+        caption = image.title or image.alt
+        if _REMOTE.match(image.src):
+            if block.label:
+                raise ValueError(f"Image {image.src!r} can't have the label {block.label!r}: only local images are numbered")
+            return image
+        width = block.options.get("width", "")
+        percent = re.fullmatch(r"(\d+(?:\.\d+)?)%", width)
+        if width and not (percent and 0 < float(percent.group(1)) <= 100):
+            raise ValueError(f"width of image {image.src!r} must be a percentage up to 100%, got {width!r}")
+        return Figure(image.src, caption, image.alt, block.label, float(percent.group(1)) / 100 if percent else None)
+
     def fill(self, target: Container, blocks: list[_Block]) -> None:
         """Add blocks to a container, nesting sections by heading level."""
         open_sections: list[tuple[int, Container]] = [(0, target)]
@@ -715,7 +827,9 @@ class _Builder:
             if block.kind == "heading" and not isinstance(target, Callout):
                 while len(open_sections) > 1 and open_sections[-1][0] >= block.level:
                     open_sections.pop()
-                section = open_sections[-1][1].section(self.text(block.text))
+                section = open_sections[-1][1].section(
+                    self.text(block.text), label=block.label, landscape=".landscape" in block.options
+                )
                 open_sections.append((block.level, section))
                 continue
             if block.kind == "heading":
@@ -730,20 +844,23 @@ class _Builder:
         kind = block.kind
         if kind == "paragraph":
             return [self.paragraph(block.text)]
+        if kind == "figure":
+            return [self.figure(block)]
         if kind == "heading":
             return [Paragraph(bold(self.text(block.text)))]
         if kind == "code":
             return [CodeBlock(block.text, block.align[0] if block.align else "")]
         if kind == "math":
             tex = _TAG.sub("", block.text.strip())
-            return [Equation(tex)] if tex.strip() else []
+            return [Equation(tex, block.label)] if tex.strip() else []
         if kind == "rule":
             return [HorizontalRule()]
         if kind == "page break":
             return [PageBreak()]
         if kind == "table":
             rows = [[self.text(cell) for cell in row] for row in block.children]
-            return [Table(rows[0], rows[1:], align=block.align)]
+            return [Table(rows[0], rows[1:], self.plain(block.caption), block.align, block.label,
+                          striped=".striped" in block.options)]
         if kind == "alert":
             callout = Callout(block.text)
             self.fill(callout, block.children)
@@ -819,6 +936,13 @@ def add_markdown(target: Container, text: str, math: bool = True, skip_title: bo
     carries on counting); HTML other than ``<br>``, ``<sub>`` and ``<sup>``
     stays as text; links to anchors (``#...``) and with unsafe schemes keep
     only their text.
+
+    Attributes caption, label and set up elements as in Pandoc: ``{#fig:x}``
+    after an image makes it a numbered :class:`Figure` (``width=60%`` also
+    works), ``Table: ... {#tbl:x}`` below a table captions it, ``{#eq:x}``
+    after ``$$...$$`` and ``{#sec:x}`` after a heading label those, and
+    ``[@fig:x]`` refers to any of them. ``{.landscape}`` after a heading puts
+    the section on landscape pages.
     """
     if not isinstance(text, str):
         raise TypeError(f"markdown() needs a string, got {type(text).__name__}")

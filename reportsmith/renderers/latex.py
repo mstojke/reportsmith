@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 from ..elements import (
     Callout,
+    CaptionList,
     CellStyle,
     CodeBlock,
     Element,
@@ -31,8 +32,8 @@ from ..colors import to_hex
 from ..equations import tex_to_ascii
 from ..highlight import latex_block, latex_style_defs, require_pygments
 from ..inline import Inline, InlineContent, has_span, without_spans
-from ..labels import callout_title, labels_for, toc_title
-from ..numbering import LATEX_PREFIXES, Numbering
+from ..labels import callout_title, caption_list_title, labels_for, toc_title
+from ..numbering import LATEX_PREFIXES, Numbering, iter_elements, turns_landscape
 from ..page import Page, segments
 from ..theme import Theme
 
@@ -122,6 +123,17 @@ _TASK_MARKS = {True: r"$\boxtimes$", False: r"$\square$"}
 def escape_latex(text: str) -> str:
     """Escape LaTeX special characters in plain text."""
     return text.translate(_ESCAPE_TABLE)
+
+
+def _extra_packages(report: "Report") -> str:
+    """Packages for features few reports use."""
+    out = ""
+    if turns_landscape(report):
+        out += "\\usepackage{pdflscape}\n"
+    if any(isinstance(el, Table) and any(rows > 1 for rows, _ in el.spans.values())
+           for el in iter_elements(report)):
+        out += "\\usepackage{multirow}\n"
+    return out
 
 
 def _page_setup(page: Page) -> str:
@@ -222,6 +234,8 @@ class LatexRenderer:
         self._numbering = Numbering(report, section_depth=self._depth)
         self._labels = labels_for(report)
         self._in_callout = 0
+        self._landscape = not report.page.is_portrait  # already sideways
+        self._turned = False  # inside a landscape section
         self._enum_depth = 0
         self._assets = Assets(self.assets_dir, self.assets_url) if self.assets_dir is not None else None
         body = "".join(self._render_element(child) for child in report.children)
@@ -237,6 +251,7 @@ class LatexRenderer:
         parts = [
             f"\\documentclass{options}{{{self.document_class}}}\n",
             DEFAULT_PREAMBLE,
+            _extra_packages(report),
             _page_setup(report.page),
             _theme_setup(report.theme),
         ]
@@ -280,7 +295,16 @@ class LatexRenderer:
     def _render_element(self, el: Element) -> str:
         if isinstance(el, Section):
             out = [self._heading(_SECTION_COMMANDS[el._level], el.title_parts, el.label)]
+            turn = el.landscape and not self._landscape
+            if turn:
+                self._landscape = self._turned = True
             out.extend(self._render_element(child) for child in el.children)
+            if turn:
+                self._landscape = self._turned = False
+                # Pictures as wide as the text must not end up taller than the page.
+                out = ["\\begin{landscape}\n"
+                       "\\setkeys{Gin}{width=\\maxwidth,height=0.8\\textheight,keepaspectratio}\n",
+                       *out, "\\end{landscape}\n\n"]
             return "".join(out)
         if isinstance(el, Heading):
             return self._heading(_SECTION_COMMANDS[el.level], el.parts)
@@ -333,6 +357,12 @@ class LatexRenderer:
                 f"{{\\renewcommand{{\\contentsname}}{{{escape_latex(toc_title(el, self._labels))}}}"
                 f"\\setcounter{{tocdepth}}{{{el.depth}}}\\tableofcontents}}\n\n"
             )
+        if isinstance(el, CaptionList):
+            if not self._numbering.captioned[el.kind]:
+                return ""
+            command = f"list{el.kind}name"
+            title = escape_latex(caption_list_title(el, self._labels))
+            return f"{{\\renewcommand{{\\{command}}}{{{title}}}\\listof{el.kind}s}}\n\n"
         if isinstance(el, Callout):
             self._in_callout += 1
             body = "".join(self._render_element(child) for child in el.children)
@@ -394,7 +424,7 @@ class LatexRenderer:
             pieces = []
             for kind, value in segments(text, report):
                 if kind == "page":
-                    pieces.append("\\thepage")
+                    pieces.append("\\thepage{}")  # braces keep a space after it
                 elif kind == "pages":
                     pieces.append("\\pageref*{LastPage}")
                 else:
@@ -493,28 +523,74 @@ class LatexRenderer:
         else:
             spec = "".join(_ALIGN_SPEC[a] for a in el.align)
 
-        def row(cells: list[list[InlineContent]], styles: list[CellStyle], prefix: str = "") -> str:
-            return prefix + " & ".join(
-                self._styled(self._cell(cell, _ALIGN_SPEC[a]), style)
-                for cell, a, style in zip(cells, el.align, styles)
-            ) + " \\\\\n"
+        def column(first: int, colspan: int, align: str) -> str:
+            """The column type of a merged cell."""
+            if not el.widths:
+                return _ALIGN_SPEC[align]
+            width = sum(el.widths[first:first + colspan])
+            return f">{{{_RAGGED[align]}\\arraybackslash}}p{{\\dimexpr {width:.4f}\\linewidth-2\\tabcolsep\\relax}}"
 
-        out = [
-            f"\\begin{{longtable}}{{{spec}}}\n",
-            "\\toprule\n",
-            row(el.headers, [CellStyle()] * len(el.headers)),
-            "\\midrule\n\\endhead\n",
-        ]
-        for i, cells in enumerate(el.rows):
-            stripe = _STRIPE if el.striped and i % 2 == 1 else ""
-            out.append(row(cells, [el.style_at(i, j) for j in range(len(cells))], stripe))
+        def merge(text: str, first: int, colspan: int, align: str) -> str:
+            if colspan == 1:
+                return text
+            return f"\\multicolumn{{{colspan}}}{{{column(first, colspan, align)}}}{{{text}}}"
+
+        def fill(row: int) -> str:
+            return _STRIPE if el.striped and row % 2 == 1 else ""
+
+        def body_row(i: int) -> str:
+            cells, j = [], 0
+            splits = True  # whether the page may end after this row
+            while j < len(el.headers):
+                top, first = el.merged.get((i, j), (i, j))
+                rowspan, colspan = el.spans.get((top, first), (1, 1))
+                align = el.align[first]
+                style = el.style_at(top, first)
+                last = i == top + rowspan - 1
+                text = self._cell(el.rows[top][first], _ALIGN_SPEC[align]) if last else ""
+                if rowspan == 1:
+                    text = self._styled(text, style)
+                else:
+                    splits = splits and last
+                    text = self._styled(text, CellStyle(style.color, None, style.bold)) if last else ""
+                    if text:
+                        # Written upwards from the last row, so that the
+                        # shading of the rows doesn't cover it.
+                        room = "=" if el.widths else "*"
+                        ragged = f"{_RAGGED[align]} " if el.widths else ""
+                        text = f"\\multirow{{-{rowspan}}}{{{room}}}{{{ragged}{text}}}"
+                    # The whole cell takes the shading of its first row.
+                    if style.background:
+                        text = self._styled(text, CellStyle(background=style.background))
+                    elif el.striped:
+                        text = (fill(top) or "\\rowcolor[HTML]{FFFFFF}").replace("\\rowcolor", "\\cellcolor") + text
+                cells.append(merge(text, first, colspan, align))
+                j = first + colspan
+            return fill(i) + " & ".join(cells) + (" \\\\\n" if splits else " \\\\*\n")
+
+        out = [f"\\begin{{longtable}}{{{spec}}}\n", "\\toprule\n"]
+        if el.header_groups:
+            out.append(" & ".join(
+                merge(self._cell(parts, "c"), j, colspan, "center") for j, parts, colspan in el.header_groups
+            ) + " \\\\\n")
+            out.extend(
+                f"\\cmidrule(lr){{{j + 1}-{j + colspan}}}\n"
+                for j, parts, colspan in el.header_groups if self._cell(parts, "c")
+            )
+        out.append(" & ".join(
+            self._cell(cell, _ALIGN_SPEC[a]) for cell, a in zip(el.headers, el.align)
+        ) + " \\\\\n")
+        out.append("\\midrule\n\\endhead\n")
+        out.extend(body_row(i) for i in range(len(el.rows)))
         if el.footer is not None:
-            footer_styles = [
-                CellStyle(s.color, s.background, True)
-                for s in (el.footer_styles.get(j, CellStyle()) for j in range(len(el.footer)))
-            ]
+            cells = []
+            for j, parts, colspan in el.footer_cells():
+                style = el.footer_styles.get(j, CellStyle())
+                text = self._cell(parts, _ALIGN_SPEC[el.align[j]])
+                text = self._styled(text, CellStyle(style.color, style.background, True))
+                cells.append(merge(text, j, colspan, el.align[j]))
             out.append("\\midrule\n")
-            out.append(row(el.footer, footer_styles))
+            out.append(" & ".join(cells) + " \\\\\n")
         out.append("\\bottomrule\n")
         if el.caption:
             label = f"\\label{{tab:{el.label}}}" if el.label else ""
@@ -544,12 +620,23 @@ class LatexRenderer:
     def _figure(self, el: Figure) -> str:
         path = self._image_path(el)
         width = f"[width={el.width:g}\\linewidth]" if el.width else ""
-        out = ["\\begin{figure}[htbp]\n\\centering\n", f"\\includegraphics{width}{{{path}}}\n"]
+        caption = ""
         if el.caption:
             label = f"\\label{{fig:{el.label}}}" if el.label else ""
-            out.append(f"\\caption{{{escape_latex(el.caption)}}}{label}\n")
-        out.append("\\end{figure}\n\n")
-        return "".join(out)
+            caption = f"{{{escape_latex(el.caption)}}}{label}"
+        return self._picture(f"\\includegraphics{width}{{{path}}}", caption)
+
+    def _picture(self, graphics: str, caption: str) -> str:
+        """An image that floats to where it fits, with ``caption`` (the
+        arguments of a caption command)."""
+        begin, command, end = "\\begin{figure}[htbp]", "\\caption", "\\end{figure}"
+        if self._turned:
+            # Floats on a page of their own aren't turned with the text.
+            begin, end = "\\par\\noindent\\begin{minipage}{\\linewidth}", "\\end{minipage}\\par"
+            command = "\\captionof*{figure}" if caption.startswith("*") else "\\captionof{figure}"
+            caption = caption.lstrip("*")
+        shown = f"{command}{caption}\n" if caption else ""
+        return f"{begin}\n\\centering\n{graphics}\n{shown}{end}\n\n"
 
     def _image(self, el: Image) -> str:
         caption = el.title or el.alt
@@ -558,11 +645,7 @@ class LatexRenderer:
             label = escape_latex(caption or el.src)
             image = escape_latex(self._labels["image"])
             return f"\\href{{{_escape_url(el.src)}}}{{[{image}: {label}]}}\n\n"
-        out = ["\\begin{figure}[htbp]\n\\centering\n", f"\\includegraphics{{{el.src}}}\n"]
-        if caption:
-            out.append(f"\\caption*{{{escape_latex(caption)}}}\n")
-        out.append("\\end{figure}\n\n")
-        return "".join(out)
+        return self._picture(f"\\includegraphics{{{el.src}}}", f"*{{{escape_latex(caption)}}}" if caption else "")
 
     # -- inline ----------------------------------------------------------
 

@@ -136,6 +136,10 @@ class Cell:
     ``"green"``, ``"amber"``, ``"blue"``, ``"gray"`` — or hex values like
     ``"#b91c1c"``; names adapt to the HTML dark theme. Markdown shows only
     ``bold``.
+
+    ``colspan`` and ``rowspan`` merge the cell with those to its right and
+    below it. Leave the merged-away cells out of their rows, as in HTML.
+    Markdown can't merge cells, so there they are left empty.
     """
 
     def __init__(
@@ -144,7 +148,14 @@ class Cell:
         color: Optional[str] = None,
         background: Optional[str] = None,
         bold: bool = False,
+        colspan: int = 1,
+        rowspan: int = 1,
     ):
+        for name, value in (("colspan", colspan), ("rowspan", rowspan)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a whole number from 1, got {value!r}")
+        self.colspan = colspan
+        self.rowspan = rowspan
         self.parts: list[InlineContent] = normalize(content)
         self.style = CellStyle(
             check_color(color, "color"), check_color(background, "background"), bool(bold)
@@ -160,12 +171,37 @@ def _cell(value: Any, where: str) -> tuple[list[InlineContent], CellStyle]:
     return normalize(value), CellStyle()
 
 
+def _span(value: Any) -> tuple[int, int]:
+    """A cell's (rowspan, colspan)."""
+    return (value.rowspan, value.colspan) if isinstance(value, Cell) else (1, 1)
+
+
+def _spread(cells: Iterable[Any], width: int, what: str) -> list[tuple[int, Any, int]]:
+    """``(column, cell, colspan)`` for a single row of cells, which must fill
+    the table's columns (or be empty)."""
+    cells = list(cells)
+    if any(_span(value)[0] > 1 for value in cells):
+        raise ValueError(f"Cells in {what} can't have a rowspan")
+    out, j = [], 0
+    for value in cells:
+        out.append((j, value, _span(value)[1]))
+        j += _span(value)[1]
+    if j != width and (cells or what == "footer"):
+        raise ValueError(f"{what} has {j} cells, expected {width}")
+    return out
+
+
 class Table(Element):
     """A table. Cells are inline text or :class:`Cell` objects (for styling).
 
     ``widths`` gives relative column widths (``[3, 1, 1]``), ``striped``
     shades every other body row, and ``footer`` adds a totals row below the
     body, set apart and in bold.
+
+    ``header_groups`` adds a row above the headers that groups columns: its
+    cells are text, or ``Cell(text, colspan=2)`` to cover several columns.
+    Cells with ``colspan`` / ``rowspan`` can also be used in rows (and
+    ``colspan`` in the footer).
     """
 
     def __init__(
@@ -178,39 +214,69 @@ class Table(Element):
         widths: Optional[Sequence[float]] = None,
         striped: bool = False,
         footer: Optional[Sequence[Union[TextLike, "Cell"]]] = None,
+        header_groups: Optional[Sequence[Union[TextLike, "Cell"]]] = None,
     ):
         if any(isinstance(h, Cell) for h in headers):
-            raise TypeError("Header cells can't be styled; use Cell in rows or the footer")
+            raise TypeError("Header cells can't be styled or merged; use header_groups to group columns")
         self.headers = [normalize(h) for h in headers]
         width = len(self.headers)
         self.rows: list[list[list[InlineContent]]] = []
         # (row, column) -> style, for styled body cells only
         self.cell_styles: dict[tuple[int, int], CellStyle] = {}
-        for i, row in enumerate(rows):
-            cells = list(row)
-            if len(cells) != width:
-                raise ValueError(
-                    f"Row {i} has {len(cells)} cells, expected {width}"
-                )
-            parsed = []
-            for j, value in enumerate(cells):
-                parts, style = _cell(value, "row")
-                parsed.append(parts)
+        # Merged cells: (row, column) of the top-left cell -> (rowspan, colspan),
+        # and of every other cell in it -> the top-left one. ``rows`` keeps one
+        # entry per column, empty for merged-away cells.
+        self.spans: dict[tuple[int, int], tuple[int, int]] = {}
+        self.merged: dict[tuple[int, int], tuple[int, int]] = {}
+        all_rows = [list(row) for row in rows]
+        for i, cells in enumerate(all_rows):
+            parsed: list[list[InlineContent]] = [[] for _ in range(width)]
+            taken = sum((i, j) in self.merged for j in range(width))
+            filled = taken + sum(_span(value)[1] for value in cells)
+            if filled != width:
+                if filled == len(cells):  # nothing merged
+                    raise ValueError(f"Row {i} has {len(cells)} cells, expected {width}")
+                raise ValueError(f"Row {i} fills {filled} columns with its merged cells, expected {width}")
+            if width and not cells:
+                raise ValueError(f"Row {i} has no cells of its own; use smaller rowspans")
+            j = 0
+            for value in cells:
+                while (i, j) in self.merged:
+                    j += 1
+                parsed[j], style = _cell(value, "row")
                 if style:
                     self.cell_styles[(i, j)] = style
+                rowspan, colspan = _span(value)
+                if (rowspan, colspan) != (1, 1):
+                    if i + rowspan > len(all_rows):
+                        raise ValueError(f"The rowspan of a cell in row {i} goes past the last row")
+                    self.spans[(i, j)] = (rowspan, colspan)
+                    for k in range(i, i + rowspan):
+                        for m in range(j, j + colspan):
+                            if (k, m) in self.merged:
+                                raise ValueError(f"Merged cells overlap in row {k}")
+                            if (k, m) != (i, j):
+                                self.merged[(k, m)] = (i, j)
+                j += colspan
             self.rows.append(parsed)
         self.footer: Optional[list[list[InlineContent]]] = None
         self.footer_styles: dict[int, CellStyle] = {}
+        self.footer_spans: dict[int, int] = {}  # column -> colspan, for merged cells
         if footer is not None:
-            cells = list(footer)
-            if len(cells) != width:
-                raise ValueError(f"footer has {len(cells)} cells, expected {width}")
-            self.footer = []
-            for j, value in enumerate(cells):
-                parts, style = _cell(value, "footer")
-                self.footer.append(parts)
+            self.footer = [[] for _ in range(width)]
+            for j, value, colspan in _spread(footer, width, "footer"):
+                self.footer[j], style = _cell(value, "footer")
                 if style:
                     self.footer_styles[j] = style
+                if colspan > 1:
+                    self.footer_spans[j] = colspan
+        #: ``(first column, content, columns)`` for each cell above the headers.
+        self.header_groups: list[tuple[int, list[InlineContent], int]] = []
+        for j, value, colspan in _spread(header_groups or (), width, "header_groups"):
+            parts, style = _cell(value, "header_groups")
+            if style:
+                raise TypeError("Header cells can't be styled; header_groups cells only take colspan")
+            self.header_groups.append((j, parts, colspan))
         self.widths: Optional[list[float]] = None
         if widths is not None:
             values = list(widths)
@@ -234,6 +300,23 @@ class Table(Element):
     def style_at(self, row: int, column: int) -> CellStyle:
         """The style of a body cell (empty when it isn't styled)."""
         return self.cell_styles.get((row, column), CellStyle())
+
+    def row_cells(self, row: int) -> list[tuple[int, list[InlineContent], int, int]]:
+        """``(column, content, rowspan, colspan)`` for each cell of a body row,
+        leaving out those merged into another."""
+        return [
+            (j, parts, *self.spans.get((row, j), (1, 1)))
+            for j, parts in enumerate(self.rows[row]) if (row, j) not in self.merged
+        ]
+
+    def footer_cells(self) -> list[tuple[int, list[InlineContent], int]]:
+        """``(column, content, colspan)`` for each cell of the footer."""
+        out, j = [], 0
+        while self.footer is not None and j < len(self.footer):
+            colspan = self.footer_spans.get(j, 1)
+            out.append((j, self.footer[j], colspan))
+            j += colspan
+        return out
 
     # -- construction from data ------------------------------------------
     # Shared options: ``columns`` selects and orders columns; ``headers``
@@ -259,6 +342,7 @@ class Table(Element):
         striped: bool = False,
         footer: Optional[Sequence[Any]] = None,
         styles: Optional[Mapping[Any, Callable[[Any], Any]]] = None,
+        header_groups: Optional[Sequence[Any]] = None,
     ) -> "Table":
         """Build a table from a sequence of dicts (keys become headers)."""
         from .data import from_records
@@ -267,6 +351,7 @@ class Table(Element):
             records, columns, headers=headers, formats=formats,
             align=align, missing=missing, caption=caption, label=label,
             widths=widths, striped=striped, footer=footer, styles=styles,
+            header_groups=header_groups,
         )
 
     @classmethod
@@ -288,6 +373,7 @@ class Table(Element):
         striped: bool = False,
         footer: Optional[Sequence[Any]] = None,
         styles: Optional[Mapping[Any, Callable[[Any], Any]]] = None,
+        header_groups: Optional[Sequence[Any]] = None,
     ) -> "Table":
         """Build a table from a CSV file path or open text file.
 
@@ -302,6 +388,7 @@ class Table(Element):
             parse_numbers=parse_numbers, headers=headers, formats=formats,
             align=align, missing=missing, caption=caption, label=label,
             widths=widths, striped=striped, footer=footer, styles=styles,
+            header_groups=header_groups,
         )
 
     @classmethod
@@ -321,6 +408,7 @@ class Table(Element):
         striped: bool = False,
         footer: Optional[Sequence[Any]] = None,
         styles: Optional[Mapping[Any, Callable[[Any], Any]]] = None,
+        header_groups: Optional[Sequence[Any]] = None,
     ) -> "Table":
         """Build a table from a pandas DataFrame (pandas is not required by
         reportsmith itself). ``index=True`` adds the index as the first column."""
@@ -330,6 +418,7 @@ class Table(Element):
             df, columns, index=index, headers=headers, formats=formats,
             align=align, missing=missing, caption=caption, label=label,
             widths=widths, striped=striped, footer=footer, styles=styles,
+            header_groups=header_groups,
         )
 
 
@@ -475,6 +564,22 @@ class TableOfContents(Element):
         self.depth = depth
 
 
+class CaptionList(Element):
+    """A list of the report's figures or tables: every one with a caption,
+    with its page number in PDF, LaTeX and Word.
+
+    ``kind`` is ``"figure"`` or ``"table"``. ``title`` defaults to "List of
+    figures" / "List of tables" in the report's language; ``""`` leaves it
+    out. A list with nothing to show is left out altogether.
+    """
+
+    def __init__(self, kind: str = "figure", title: Optional[str] = None):
+        if kind not in ("figure", "table"):
+            raise ValueError(f"kind must be 'figure' or 'table', got {kind!r}")
+        self.kind = kind
+        self.title = title
+
+
 class Container(Element):
     """Mixin providing the fluent builder API shared by Report and Section."""
 
@@ -503,8 +608,9 @@ class Container(Element):
         (or of a list of elements), re-levelled to fit here.
 
         Copies are deep, so the same source can be merged into several
-        places. Tables of contents in a container source are skipped, since
-        a TOC already covers the report it ends up in. ``label_prefix`` is
+        places. Tables of contents and lists of figures or tables in a
+        container source are skipped, since they already cover the report they
+        end up in. ``label_prefix`` is
         prepended to every figure/table label in the copies and to the
         ``ref()`` cross-references that point to them, to keep labels unique
         when merging reports.
@@ -514,7 +620,7 @@ class Container(Element):
         from_container = isinstance(source, Container)
         elements = source.children if isinstance(source, Container) else list(source)
         for element in elements:
-            if from_container and isinstance(element, TableOfContents):
+            if from_container and isinstance(element, (TableOfContents, CaptionList)):
                 continue
             element = copy.deepcopy(element)
             if from_container:
@@ -524,10 +630,11 @@ class Container(Element):
             self.add(element)
         return self
 
-    def section(self, title: TextLike, label: str = "") -> "Section":
+    def section(self, title: TextLike, label: str = "", landscape: bool = False) -> "Section":
         """Add a nested section (usable as a context manager). ``label``
-        lets :func:`~reportsmith.ref` refer to it ("Section 2.1")."""
-        section = Section(title, level=self._level + 1, label=label)
+        lets :func:`~reportsmith.ref` refer to it ("Section 2.1").
+        ``landscape=True`` puts it on landscape pages of its own."""
+        section = Section(title, level=self._level + 1, label=label, landscape=landscape)
         self.children.append(section)
         return section
 
@@ -593,9 +700,13 @@ class Container(Element):
         widths: Optional[Sequence[float]] = None,
         striped: bool = False,
         footer: Optional[Sequence[Any]] = None,
+        header_groups: Optional[Sequence[Any]] = None,
     ) -> "Container":
-        """Add a :class:`Table`; cells may be :class:`Cell` objects for styling."""
-        self.children.append(Table(headers, rows, caption, align, label, widths, striped, footer))
+        """Add a :class:`Table`; cells may be :class:`Cell` objects for
+        styling and merging."""
+        self.children.append(
+            Table(headers, rows, caption, align, label, widths, striped, footer, header_groups)
+        )
         return self
 
     def table_from_records(
@@ -655,6 +766,16 @@ class Container(Element):
         self.children.append(TableOfContents(title, depth))
         return self
 
+    def list_of_figures(self, title: Optional[str] = None) -> "Container":
+        """Add a list of all captioned figures; see :class:`CaptionList`."""
+        self.add(CaptionList("figure", title))
+        return self
+
+    def list_of_tables(self, title: Optional[str] = None) -> "Container":
+        """Add a list of all captioned tables; see :class:`CaptionList`."""
+        self.add(CaptionList("table", title))
+        return self
+
     def markdown(self, text: str, math: bool = True) -> "Container":
         """Add content written in Markdown.
 
@@ -686,10 +807,16 @@ class Section(Container):
 
     Supports ``with`` syntax purely for readable indentation — entering and
     exiting the context has no side effects.
+
+    ``landscape=True`` turns the page sideways for the section, for wide
+    tables and figures: it starts on a new page, and so does what follows it.
+    It changes nothing in Markdown, in HTML on screen, or in a report whose
+    pages are landscape already.
     """
 
-    def __init__(self, title: TextLike, level: int = 1, label: str = ""):
+    def __init__(self, title: TextLike, level: int = 1, label: str = "", landscape: bool = False):
         super().__init__()
+        self.landscape = bool(landscape)
         self.title_parts: list[InlineContent] = normalize(title)
         self._level = min(level, 6)
         # Name for ref(); sections always have a title, so no caption needed.
@@ -738,11 +865,11 @@ class Callout(Container):
         return self.title or self.kind.capitalize()
 
     def add(self, element: Element) -> "Container":
-        if isinstance(element, (Section, TableOfContents)):
+        if isinstance(element, (Section, TableOfContents, CaptionList)):
             raise TypeError(f"A callout cannot contain a {type(element).__name__}")
         return super().add(element)
 
-    def section(self, title: TextLike, label: str = "") -> "Section":
+    def section(self, title: TextLike, label: str = "", landscape: bool = False) -> "Section":
         raise TypeError("A callout cannot contain sections; use heading() instead")
 
     def toc(self, title: Optional[str] = None, depth: int = 3) -> "Container":
@@ -773,7 +900,7 @@ def _relevel(element: Element, parent_level: int) -> None:
 
 def _drop_tocs(element: Element) -> None:
     if isinstance(element, Container):
-        element.children = [c for c in element.children if not isinstance(c, TableOfContents)]
+        element.children = [c for c in element.children if not isinstance(c, (TableOfContents, CaptionList))]
         for child in element.children:
             _drop_tocs(child)
 
@@ -799,6 +926,7 @@ def _prefix_labels(element: Element, prefix: str) -> None:
                 _prefix_labels(item, prefix)
     elif isinstance(element, Table):
         element.headers = [fix(h) for h in element.headers]
+        element.header_groups = [(j, fix(parts), n) for j, parts, n in element.header_groups]
         element.rows = [[fix(cell) for cell in row] for row in element.rows]
         if element.footer is not None:
             element.footer = [fix(cell) for cell in element.footer]

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 from ..elements import (
     Callout,
+    CaptionList,
     CodeBlock,
     Element,
     Figure,
@@ -29,7 +30,7 @@ from ..elements import (
 )
 from ..assets import Assets, data_uri, path_reference
 from ..inline import Inline, InlineContent, has_span
-from ..labels import labels_for, toc_title
+from ..labels import caption_list_title, labels_for, toc_title
 from ..numbering import Numbering
 from ..toc import TocEntry, build_tree, collect_entries, heading_anchors, plain_text
 
@@ -153,7 +154,7 @@ class MarkdownRenderer:
                 fence += "`"
             return [f"{fence}{el.language}\n{el.source}\n{fence}"]
         if isinstance(el, ListElement):
-            return ["\n".join(self._list_lines(el, indent=0))]
+            return ["\n".join(self._list_lines(el))]
         if isinstance(el, DefinitionList):
             # Markdown has no standard definition-list syntax; a bulleted
             # "**Term**: definition" reads well everywhere.
@@ -180,6 +181,11 @@ class MarkdownRenderer:
             return [el.content] if el.format in ("markdown", "both") else []
         if isinstance(el, TableOfContents):
             return self._toc(el)
+        if isinstance(el, CaptionList):
+            items = self._numbering.captioned[el.kind]
+            title = caption_list_title(el, self._labels)
+            lines = "\n".join(f"- {self._numbering.caption_label(item)}: {item.caption}" for item in items)
+            return ([f"**{title}**"] if title else []) + [lines] if items else []
         if isinstance(el, Callout):
             return [self._callout(el)]
         raise TypeError(f"Cannot render element of type {type(el).__name__}")
@@ -219,7 +225,7 @@ class MarkdownRenderer:
 
     def _figure(self, el: Figure) -> str:
         if el.kind == "path":
-            url = path_reference(el.source)
+            url = path_reference(el.source).replace(" ", "%20")
         else:
             data, fmt = el.image_data("png")
             url = self._assets.write(data, fmt) if self._assets else data_uri(data, fmt)
@@ -240,13 +246,15 @@ class MarkdownRenderer:
             return text
         return f"**{text}**"
 
-    def _list_lines(self, el: ListElement, indent: int) -> list[str]:
+    def _list_lines(self, el: ListElement, pad: str = "") -> list[str]:
         lines: list[str] = []
-        pad = "  " * indent
+        marker = f"{el.start}." if el.ordered else "-"
         counter = el.start - 1
         for item in el.items:
             if isinstance(item, ListElement):
-                lines.extend(self._list_lines(item, indent + 1))
+                # Indented to the text of the item it belongs to, which is
+                # further in after "1." than after "-".
+                lines.extend(self._list_lines(item, pad + " " * (len(marker) + 1)))
             else:
                 counter += 1
                 marker = f"{counter}." if el.ordered else "-"
@@ -263,7 +271,13 @@ class MarkdownRenderer:
             text = cell(parts)
             return self._term(parts).replace("|", "\\|").replace("  \n", "\n").replace("\n", "<br>") if bold and text else text
 
-        lines = ["| " + " | ".join(cell(h) for h in el.headers) + " |"]
+        headers = [cell(h) for h in el.headers]
+        for j, parts, colspan in el.header_groups:
+            # Markdown has one header row: name the group in each column.
+            group = cell(parts)
+            for k in range(j, j + colspan):
+                headers[k] = f"{group}: {headers[k]}" if group and headers[k] else group or headers[k]
+        lines = ["| " + " | ".join(headers) + " |"]
         lines.append("| " + " | ".join(_ALIGN_MARKERS[a] for a in el.align) + " |")
         for i, row in enumerate(el.rows):
             lines.append("| " + " | ".join(

@@ -5,6 +5,7 @@ import io
 import re
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -171,3 +172,23 @@ class TestErrors:
         with pytest.raises(SystemExit) as exc:
             main(args)
         assert exc.value.code == 2
+
+
+def test_figures_and_caption_lists(tmp_path):
+    from reportsmith.renderers.docx import placeholder_png
+
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "my pic.png").write_bytes(placeholder_png(20, 10))
+    source = tmp_path / "in" / "doc.md"
+    source.write_text(
+        "---\nlist_of_tables: true\n---\nSee [@fig:a].\n\n![Alt](my%20pic.png){#fig:a}\n\n| A |\n|---|\n| 1 |\n\n: Costs\n",
+        encoding="utf-8",
+    )
+    out = [tmp_path / "out" / f"doc.{e}" for e in ("md", "html", "tex", "docx")]
+    assert main(["build", str(source), "--list-of-figures", *(a for o in out for a in ("-o", str(o)))]) == 0
+    md = out[0].read_text(encoding="utf-8")
+    assert "- Figure 1: Alt" in md and "- Table 1: Costs" in md and "](../in/my%20pic.png)" in md
+    assert 'src="../in/my pic.png"' in out[1].read_text(encoding="utf-8")
+    assert "{../in/my pic.png}" in out[2].read_text(encoding="utf-8")
+    with zipfile.ZipFile(out[3]) as z:
+        assert any(n.startswith("word/media/") for n in z.namelist())

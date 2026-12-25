@@ -20,6 +20,7 @@ Quick start::
 from .inline import Inline, bold, code, footnote, italic, link, math, ref, strike, sub, sup
 from .elements import (
     Callout,
+    CaptionList,
     Cell,
     CodeBlock,
     Equation,
@@ -61,6 +62,7 @@ __all__ = [
     "Table",
     "Cell",
     "TableOfContents",
+    "CaptionList",
     "ListElement",
     "DefinitionList",
     "TaskList",

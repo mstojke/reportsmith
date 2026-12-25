@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Iterable, Optional, Sequence, Union
 
 from ..elements import (
     Callout,
+    CaptionList,
     CellStyle,
     CodeBlock,
     Element,
@@ -45,8 +46,8 @@ from ..colors import to_rgb
 from ..equations import SCRIPT_FALLBACK, render_equation, tex_to_unicode, to_latin1
 from ..highlight import pdf_tokens, require_pygments
 from ..inline import Inline, InlineContent
-from ..labels import callout_title, labels_for, toc_title
-from ..numbering import Numbering
+from ..labels import callout_title, caption_list_title, labels_for, toc_title
+from ..numbering import Numbering, kind_of, listed_kinds
 from ..page import segments
 from ..theme import Theme, find_font
 from .docx import image_size, svg_size
@@ -164,6 +165,15 @@ class PdfRenderer:
         self._heading_color = _TEXT
 
     def render(self, report: "Report") -> bytes:
+        self._caption_pages: dict[int, int] = {}  # id(figure/table) -> page
+        if listed_kinds(report):
+            # Lists of figures and tables show page numbers that are only
+            # known at the end. Their length doesn't depend on them, so a
+            # first run finds the pages and a second one shows them.
+            self._render(report)
+        return self._render(report)
+
+    def _render(self, report: "Report") -> bytes:
         try:
             from fpdf import FPDF
         except ImportError:
@@ -205,6 +215,11 @@ class PdfRenderer:
         self._toc_targets: dict[int, tuple[int, int]] = {}  # id -> (link, page)
         self._footnotes: list[tuple[str, int]] = []  # (text, link)
         self._ref_links: dict[str, int] = {}  # label -> fpdf link id
+        self._item_links: dict[int, int] = {}  # id(figure/table) -> fpdf link id
+        self._listed = listed_kinds(report)
+        self._landscape = not page.is_portrait  # already sideways
+        self._turn_back = False  # a landscape section ended: what follows needs a page
+        self._footer_done = False
         pdf.add_page()
         from .. import __version__
 
@@ -220,12 +235,13 @@ class PdfRenderer:
         pdf.set_creator(f"reportsmith {__version__}")
         if report.cover is not None:
             self._cover(pdf, report)
-            pdf.add_page()
+            pdf.add_page(same=True)
         else:
             self._title_block(pdf, report)
         for child in report.children:
             self._element(pdf, child)
         if self._footnotes:
+            self._after_landscape(pdf)
             self._endnotes(pdf)
         return bytes(pdf.output())
 
@@ -260,7 +276,7 @@ class PdfRenderer:
 
     def _page_band(self, pdf, report: "Report", band, top: bool) -> None:
         """Draw a running header (top) or footer (bottom) on the current page."""
-        if band is None or (pdf.page_no() == 1 and (top or report.cover is not None)):
+        if band is None or (not top and self._footer_done) or (pdf.page_no() == 1 and (top or report.cover is not None)):
             # The first page has the title block instead of a header; a
             # cover page has neither header nor footer.
             return
@@ -354,7 +370,37 @@ class PdfRenderer:
 
     # -- elements --------------------------------------------------------
 
+    def _start_landscape(self, pdf) -> None:
+        self._turn_back = False
+        if pdf.get_y() <= pdf.t_margin + 0.01 and pdf.page_no() > 1:
+            # On a page that is still empty (after a page break, the cover or
+            # the table of contents): put the landscape one in its place. The
+            # page before it already has its footer.
+            del pdf.pages[pdf.page]
+            pdf.page -= 1
+            self._footer_done = True
+        pdf.add_page(orientation="landscape")
+        self._footer_done = False
+
+    def _after_landscape(self, pdf) -> None:
+        if self._turn_back:
+            self._turn_back = False
+            pdf.add_page(orientation="portrait")
+
     def _element(self, pdf, el: Element) -> None:
+        if isinstance(el, Section) and el.landscape and not self._landscape:
+            self._start_landscape(pdf)
+            self._landscape = True
+            self._element(pdf, el)
+            self._landscape = False
+            self._turn_back = True
+            return
+        if isinstance(el, Raw) or (isinstance(el, CaptionList) and not self._numbering.captioned[el.kind]):
+            return
+        if self._turn_back:
+            self._after_landscape(pdf)
+            if isinstance(el, PageBreak):
+                return
         if isinstance(el, Section):
             self._keep_with_next(pdf)
             # PDF outline (bookmarks): top-level sections at outline level 0.
@@ -394,7 +440,7 @@ class PdfRenderer:
         elif isinstance(el, PageBreak):
             # Skip it at the very top of a page, to avoid a blank page.
             if pdf.get_y() > pdf.t_margin + 0.01:
-                pdf.add_page()
+                pdf.add_page(same=True)
         elif isinstance(el, ListElement):
             root = pdf.l_margin
             self._list_items(pdf, el, root, 0)
@@ -411,8 +457,8 @@ class PdfRenderer:
             pdf.set_draw_color(*_BORDER)
             pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
             pdf.ln(4)
-        elif isinstance(el, Raw):
-            pass  # format-specific passthrough has no meaning in PDF
+        elif isinstance(el, CaptionList):
+            self._caption_list(pdf, el)
         elif isinstance(el, Callout):
             self._callout(pdf, el)
         elif isinstance(el, TableOfContents):
@@ -456,7 +502,7 @@ class PdfRenderer:
     def _render_toc(self, pdf, outline) -> None:
         def make_room(h: float) -> None:
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
 
         assert self._toc is not None
         pdf.set_x(pdf.l_margin)  # fpdf2 restores only the y of the reserved space
@@ -479,7 +525,38 @@ class PdfRenderer:
             pdf.cell(_TOC_PAGE_W, _TOC_ROW_H, str(page or ""), align="R", link=link,
                      new_x="LMARGIN", new_y="NEXT")
         while pdf.page_no() < self._toc_start + self._toc_pages - 1:
-            pdf.add_page()
+            pdf.add_page(same=True)
+
+    def _caption_list(self, pdf, el: CaptionList) -> None:
+        def make_room(h: float) -> None:
+            if pdf.get_y() + h > pdf.page_break_trigger:
+                pdf.add_page(same=True)
+
+        title = caption_list_title(el, self._labels)
+        if title:
+            make_room(_TOC_TITLE_H + 2 + _TOC_ROW_H)
+            pdf.set_text_color(*_TEXT)
+            pdf.set_font(self.body_family, "B", _HEADING_SIZES[2])
+            pdf.cell(0, _TOC_TITLE_H, self._t(title), new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(2)
+        for item in self._numbering.captioned[el.kind]:
+            make_room(_TOC_ROW_H)
+            pdf.set_text_color(*_TEXT)
+            pdf.set_font(self.body_family, "", BODY_SIZE)
+            link = self._item_link(pdf, item)
+            name_w = pdf.epw - _TOC_PAGE_W
+            text = self._t(f"{self._numbering.caption_label(item)}: {item.caption}")
+            pdf.set_x(pdf.l_margin)
+            pdf.cell(name_w, _TOC_ROW_H, self._fit(pdf, text, name_w - 2), link=link)
+            page = self._caption_pages.get(id(item), "")
+            pdf.cell(_TOC_PAGE_W, _TOC_ROW_H, str(page), align="R", link=link,
+                     new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(4)
+
+    def _item_link(self, pdf, el: "Figure | Table") -> int:
+        if id(el) not in self._item_links:
+            self._item_links[id(el)] = pdf.add_link()
+        return self._item_links[id(el)]
 
     def _fit(self, pdf, text: str, width: float) -> str:
         """Truncate ``text`` with an ellipsis so it fits on one line."""
@@ -531,7 +608,7 @@ class PdfRenderer:
     def _keep_with_next(self, pdf) -> None:
         # Avoid a heading orphaned at the bottom of a page.
         if pdf.get_y() > max(pdf.page_break_trigger - 30, pdf.t_margin + 0.01):
-            pdf.add_page()
+            pdf.add_page(same=True)
 
     def _heading(self, pdf, parts: list[InlineContent], level: int) -> None:
         size = _HEADING_SIZES[level]
@@ -572,7 +649,7 @@ class PdfRenderer:
             wrapped = pdf.multi_cell(0, line_h, plain, dry_run=True, output="LINES")
             height = line_h * len(wrapped)
             if pdf.get_y() + height > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             y = pdf.get_y()
             pdf.set_fill_color(*_CODE_BG)
             pdf.rect(pdf.l_margin, y, pdf.epw, height, style="F")
@@ -609,7 +686,7 @@ class PdfRenderer:
         box = 3.2
         for done, text in el.items:
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             # Boxes are drawn, not typed: ☐/☒ glyphs are missing from many fonts.
             x, y = root + 0.5, pdf.get_y() + (h - box) / 2
             pdf.set_draw_color(*_TEXT)
@@ -659,7 +736,7 @@ class PdfRenderer:
             if w > room:  # too wide: scale down to fit
                 w, h = room, h * room / w
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             self._mark_equation(pdf, el)
             top = pdf.get_y()
             pdf.image(io.BytesIO(data), x=pdf.l_margin + (pdf.epw - w) / 2, y=top, w=w, h=h)
@@ -668,7 +745,7 @@ class PdfRenderer:
             pdf.set_text_color(*_TEXT)
             h = 7
             if pdf.get_y() + h > pdf.page_break_trigger:
-                pdf.add_page()
+                pdf.add_page(same=True)
             self._mark_equation(pdf, el)
             top = pdf.get_y()
             pdf.set_xy(pdf.l_margin + tag_w, top)
@@ -706,6 +783,8 @@ class PdfRenderer:
     def _mark_target(self, pdf, el: "Figure | Table") -> None:
         if el.label:
             pdf.set_link(self._ref_link(pdf, el.label), y=pdf.get_y(), page=pdf.page_no())
+        if kind_of(el) in self._listed and el.caption:
+            pdf.set_link(self._item_link(pdf, el), y=pdf.get_y(), page=pdf.page_no())
 
     def _caption(self, pdf, el: "Figure | Table", align: str = "L") -> None:
         pdf.ln(1)
@@ -713,6 +792,7 @@ class PdfRenderer:
         pdf.set_font(self.body_family, "I", 9)
         text = f"**{self._numbering.caption_label(el)}:** {self._md_escape(el.caption)}"
         pdf.multi_cell(0, 5, self._t(text), align=align, markdown=True, new_x="LMARGIN", new_y="NEXT")
+        self._caption_pages[id(el)] = pdf.page_no()
 
     @staticmethod
     def _picture(el: Figure, width: float, room: float) -> tuple[Union[str, io.BytesIO], float]:
@@ -731,7 +811,13 @@ class PdfRenderer:
         room = pdf.eph - (12 if el.caption else 0)
         try:
             source, w = self._picture(el, pdf.epw * (el.width or 1), room)
+            page = pdf.page_no()
             pdf.image(source, x=pdf.l_margin + (pdf.epw - w) / 2, w=w)
+            if pdf.page_no() != page:  # it didn't fit below the text before it
+                y = pdf.get_y()
+                pdf.set_y(pdf.t_margin)
+                self._mark_target(pdf, el)
+                pdf.set_y(y)
         except Exception:
             # Missing/unreadable file: render a placeholder, keep going.
             pdf.set_font(self.body_family, "I", 10)
@@ -781,6 +867,11 @@ class PdfRenderer:
             options["cell_fill_color"] = _STRIPE
             options["cell_fill_mode"] = TableCellFillMode.EVEN_ROWS
 
+        if el.header_groups:
+            options["num_heading_rows"] = 2
+            if el.striped:
+                options["cell_fill_mode"] = TableCellFillMode.ROWS
+
         def face(style: CellStyle, footer: bool = False) -> Optional[FontFace]:
             if not (style or footer):
                 return None
@@ -794,19 +885,26 @@ class PdfRenderer:
             )
 
         with pdf.table(**options) as table:
+            if el.header_groups:
+                groups = table.row()
+                for _, parts, colspan in el.header_groups:
+                    groups.cell(self._t(self._cell_text(pdf, parts, heading=True)), colspan=colspan,
+                                align="CENTER", style=FontFace(fill_color=_STRIPE) if el.striped else None)
             header = table.row()
             for parts in el.headers:
                 header.cell(self._t(self._cell_text(pdf, parts, heading=True)))
-            for i, row_parts in enumerate(el.rows):
+            for i in range(len(el.rows)):
                 row = table.row()
-                for j, parts in enumerate(row_parts):
-                    row.cell(self._t(self._cell_text(pdf, parts)), style=face(el.style_at(i, j)))
+                for j, parts, rowspan, colspan in el.row_cells(i):
+                    row.cell(self._t(self._cell_text(pdf, parts)), style=face(el.style_at(i, j)),
+                             align=el.align[j].upper(), rowspan=rowspan, colspan=colspan)
             if el.footer is not None:
                 row = table.row()
-                for j, parts in enumerate(el.footer):
+                for j, parts, colspan in el.footer_cells():
                     style = el.footer_styles.get(j, CellStyle())
                     # Bold comes from the cell style, so bold markers would toggle it off.
-                    row.cell(self._t(self._cell_text(pdf, parts, heading=True)), style=face(style, footer=True))
+                    row.cell(self._t(self._cell_text(pdf, parts, heading=True)), style=face(style, footer=True),
+                             align=el.align[j].upper(), colspan=colspan)
         if el.caption:
             self._caption(pdf, el)
         pdf.ln(2.5)

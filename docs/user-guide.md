@@ -7,15 +7,15 @@ This guide walks through every feature. For a terse signature-level listing, see
 ## Contents
 
 1. [Creating a report](#creating-a-report) — including [metadata](#metadata), [language and labels](#language-and-labels), [cover pages](#cover-page), [page setup](#page-setup) and [themes](#themes)
-2. [Sections](#sections) — including [section numbering](#section-numbering) and [reusing and merging content](#reusing-and-merging-content)
+2. [Sections](#sections) — including [landscape sections](#landscape-sections), [section numbering](#section-numbering) and [reusing and merging content](#reusing-and-merging-content)
 3. [Text and inline formatting](#text-and-inline-formatting) — including [nested styles](#nested-styles), [footnotes](#footnotes) and [Markdown input](#markdown-input)
-4. [Tables](#tables) — including [table styling](#table-styling) and [tables from data](#tables-from-data)
+4. [Tables](#tables) — including [table styling](#table-styling), [merged cells](#merged-cells-and-grouped-headers) and [tables from data](#tables-from-data)
 5. [Lists](#lists) — including [definition and task lists](#definition-lists-and-task-lists)
 6. [Code blocks, quotes, images, rules](#code-blocks-quotes-images-rules) — including [syntax highlighting](#syntax-highlighting)
 7. [Figures](#figures) — including [numbering and cross-references](#numbering-and-cross-references)
 8. [Math](#math)
 9. [Callouts](#callouts)
-10. [Table of contents](#table-of-contents)
+10. [Table of contents](#table-of-contents) — including [lists of figures and tables](#lists-of-figures-and-tables)
 11. [Raw passthrough content](#raw-passthrough-content)
 12. [Exporting](#exporting) — including [page headers, footers and numbers](#page-headers-footers-and-numbers)
 13. [Exporting to LaTeX](#exporting-to-latex)
@@ -92,7 +92,7 @@ Report("Q3 Report", labels={"figure": "Fig.", "section": "§"})
 Report("Kvartalsrapport", language="da", labels={"figure": "Figur", "table": "Tabel", "contents": "Indhold"})
 ```
 
-The keys are `figure`, `table`, `equation`, `section`, `contents`, `notes`, `author`, `date`, `note`, `tip`, `important`, `warning`, `caution`, `image` and `logo` (placeholders for missing images), and `back_to_reference` (the HTML footnote back-link's accessible name); an unknown key raises `ValueError`. `reportsmith.labels.TRANSLATIONS` holds the built-in tables.
+The keys are `figure`, `table`, `equation`, `section`, `contents`, `list_of_figures`, `list_of_tables`, `notes`, `author`, `date`, `note`, `tip`, `important`, `warning`, `caution`, `image` and `logo` (placeholders for missing images), and `back_to_reference` (the HTML footnote back-link's accessible name); an unknown key raises `ValueError`. `reportsmith.labels.TRANSLATIONS` holds the built-in tables.
 
 A title you pass yourself — `toc(title=...)`, `callout(..., title=...)` — is used as given; leave it out to get the label. `toc(title="")` still means no title.
 
@@ -193,6 +193,17 @@ s.paragraph("Overall results were positive.")
 ```
 
 If you need an out-of-band heading (not tied to a section), use `heading(text, level=None)`; when `level` is omitted it defaults to one deeper than the container it's added to.
+
+### Landscape sections
+
+`landscape=True` turns the page sideways for one section, for a wide table or picture in an otherwise portrait report:
+
+```python
+with report.section("All regions", landscape=True) as s:
+    s.table(...)
+```
+
+The section, with its subsections, starts on a new landscape page, and whatever follows it starts on a new portrait one. This works in PDF, Word, LaTeX and printed HTML; it changes nothing in Markdown, in HTML on screen, or when the whole report is [landscape](#page-setup) already. In LaTeX, running headers and footers stay on the page's long sides, as is usual there, and pictures in the section stay where they are in the text.
 
 ### Section numbering
 
@@ -344,8 +355,32 @@ Some things are simplified, because reports have no matching element:
 
 - Quotes and list items hold text, so a code block, table or image inside one is placed after it. A numbered list then carries on counting.
 - HTML tags are shown as text, except `<br>`, `<sub>` and `<sup>`. Comments are dropped.
-- Links to anchors (`#section`) and links with schemes other than `http`, `https`, `mailto`, `tel` and `ftp` (such as `javascript:`) keep only their text.
+- Links to anchors (`#section`) other than labels, and links with schemes other than `http`, `https`, `mailto`, `tel` and `ftp` (such as `javascript:`) keep only their text.
 - An image within a line of text becomes a link to it, or its description if it is a local file.
+
+**Captions, labels and references** are written as in Pandoc, with attributes in braces:
+
+```markdown
+Sales grew in every region ([@fig:sales]), at the cost shown in [@tbl:costs].
+
+![Sales by region](sales.png){#fig:sales width=60%}
+
+| Item  | EUR |
+|:------|----:|
+| Hosts | 120 |
+
+Table: Costs {#tbl:costs}
+
+$$ E = mc^2 $$ {#eq:energy}
+
+## Every region {#sec:regions .landscape}
+```
+
+- `{...}` after an image on its own line makes it a numbered [figure](#figures), captioned with its title (`![alt](file "title")`) or else its description. `width` is a percentage of the text width. Without braces, an image isn't numbered.
+- `Table: ...` or `: ...` below a table, or `Table: ...` above it, is its caption. `{.striped}` shades every other row.
+- `#label` works on those, on `$$...$$` and on headings; `{.landscape}` makes a heading's section a [landscape](#landscape-sections) one.
+- `[@label]` becomes "Figure 1", "Table 1", "Equation 1" or "Section 1", like [`ref()`](#numbering-and-cross-references). `[@a; @b]` refers to several, `[your text](#label)` uses your text, and `@label` works without brackets too. Labels are shared with the rest of the report: `ref("fig:sales")` works from Python, and a label set in Python can be used here if it starts with `fig:`, `tbl:`, `tab:`, `sec:` or `eq:`.
+- `[@name]` stays as it is when nothing has that label, as it may be a citation, unless it starts with one of those prefixes: then it's an error.
 
 Images can refer to local files, which PDF and Word exports embed, and math is passed to LaTeX as it is. For text you don't trust, check it for images and use `math=False`.
 
@@ -391,7 +426,7 @@ s.table(
 - **`widths`** — relative column widths, one per column (`[2, 1, 1, 3]` makes the last column three times as wide as the second). HTML uses `<col>` widths, LaTeX fixed-width columns that keep each column's alignment, PDF column widths. Markdown has no column widths.
 - **`striped=True`** — shades every other body row (and, in PDF, the header) for readability.
 - **`footer`** — a totals row below the body, one cell per column: bold and set apart by a rule (`<tfoot>` in HTML, a `\midrule` in LaTeX, a bold last row in Markdown). Never striped.
-- **`Cell(content, color=None, background=None, bold=False)`** — a styled cell, usable in rows and the footer. Colours are `"red"`, `"green"`, `"amber"`, `"blue"`, `"gray"` (also `"grey"`) or hex values like `"#7c3aed"` / `"#eef"`. Named colours use a strong shade for text and a pale tint for backgrounds, and in HTML adapt to the dark theme (and print in their light shades); hex values are used as given in every theme. Markdown shows only `bold`. Header cells can't be styled.
+- **`Cell(content, color=None, background=None, bold=False)`** — a styled cell, usable in rows and the footer. Colours are `"red"`, `"green"`, `"amber"`, `"blue"`, `"gray"` (also `"grey"`) or hex values like `"#7c3aed"` / `"#eef"`. Named colours use a strong shade for text and a pale tint for backgrounds, and in HTML adapt to the dark theme (and print in their light shades); hex values are used as given in every theme. Markdown shows only `bold`. Header cells can't be styled. Cells can also be [merged](#merged-cells-and-grouped-headers).
 
 For [tables from data](#tables-from-data), `styles` styles cells from their values — each function gets the raw value (before formatting) and returns `Cell` options or `None`:
 
@@ -405,6 +440,24 @@ s.table_from_records(
 ```
 
 Missing values (`None`, NaN) aren't passed to style functions. `widths`, `striped` and `footer` work for data tables too.
+
+### Merged cells and grouped headers
+
+`Cell(..., colspan=2)` covers two columns and `Cell(..., rowspan=2)` two rows. Leave the cells it covers out of their rows, as in HTML. `header_groups` adds a row above the headers to group columns:
+
+```python
+s.table(
+    ["Region", "Segment", "Q1", "Q2", "Q3", "Q4"],
+    [
+        [Cell("EMEA", rowspan=2), "Retail", 1.10, 1.15, 1.19, 1.24],
+        ["Wholesale", Cell("Not reported", colspan=2), 0.47, 0.49],
+    ],
+    header_groups=["", "", Cell("First half", colspan=2), Cell("Second half", colspan=2)],
+    footer=[Cell("Total", colspan=2), 1.10, 1.15, 1.66, 1.73],
+)
+```
+
+Every row must fill the table's columns exactly, counting merged cells; anything else raises `ValueError`. A merged cell has the alignment of its first column, and groups are centred. Footer cells and groups can't have a `rowspan`. Markdown can't merge cells: there the text goes in the first one, the rest are empty, and a group's name is put before each header ("First half: Q1").
 
 ### Tables from data
 
@@ -658,6 +711,18 @@ How each format renders it:
 
 Entries use the plain text of each title in Markdown and PDF; HTML keeps inline formatting such as bold. In PDF only the first TOC in a report is rendered (an fpdf2 limitation), and content after it starts on a new page.
 
+### Lists of figures and tables
+
+`list_of_figures(title=None)` and `list_of_tables(title=None)` list every figure or table [with a caption](#numbering-and-cross-references), usually after the table of contents:
+
+```python
+report.toc()
+report.list_of_figures()
+report.list_of_tables()
+```
+
+They link to each item in HTML, PDF, LaTeX and Word, and show page numbers in the last three. Word fills those in when it opens the file; in LaTeX, compile twice. The titles are in the report's language; pass `title="..."` to use your own, or `""` for none. A list with nothing in it is left out.
+
 ## Raw passthrough content
 
 `raw(content, format=...)` injects verbatim content into one or both outputs — the escape hatch for anything the element set doesn't cover:
@@ -745,7 +810,7 @@ The document compiles with pdfLaTeX, XeLaTeX, or LuaLaTeX. It uses the `article`
 
 Options (on `to_latex()`, `save_latex()`, and `LatexRenderer`):
 
-- `full_document=False` returns only the body (sections onward — no preamble, title block, or `\begin{document}`), ready to `\input` into your own document. Your document then needs the packages listed in `reportsmith.renderers.latex.DEFAULT_PREAMBLE`, and the `rscallout` environment and `rs*` colours defined there if the report contains callouts.
+- `full_document=False` returns only the body (sections onward — no preamble, title block, or `\begin{document}`), ready to `\input` into your own document. Your document then needs the packages listed in `reportsmith.renderers.latex.DEFAULT_PREAMBLE`, `pdflscape` for [landscape sections](#landscape-sections), `multirow` for cells with a `rowspan`, and the `rscallout` environment and `rs*` colours defined there if the report contains callouts.
 - `document_class="report"` / `class_options="12pt,letterpaper"` change the `\documentclass` line.
 - `preamble="..."` is appended after the built-in preamble, e.g. `preamble="\\usepackage{siunitx}"` or `\\renewcommand` tweaks.
 - `numbered=True` numbers sections (three levels, LaTeX's default); by default they are unnumbered (but still bookmarked). `Report(section_numbers=...)` does the same in every format and takes precedence.
@@ -851,6 +916,7 @@ Uptime was **99.97%** this quarter.
 | `--lang` | `lang` | The [language of labels](#language-and-labels) |
 | | `description`, `keywords` | [Metadata](#metadata) |
 | `--toc`, `--cover` | `toc`, `cover` | A table of contents; a cover page |
+| `--list-of-figures`, `--list-of-tables` | `list_of_figures`, `list_of_tables` | [Lists of figures and tables](#lists-of-figures-and-tables) |
 | `--section-numbers` | `section_numbers` | Section numbering; front matter may give a depth, 1–5 |
 | `--header`, `--footer` | `header`, `footer` | [Running header and footer](#page-headers-footers-and-numbers); front matter may give a `[left, centre, right]` list |
 | `--page`, `--landscape`, `--margins` | `page`, `landscape`, `margins` | [Page setup](#page-setup): a size name or `200x150`; margins like `20` or `18,25` |

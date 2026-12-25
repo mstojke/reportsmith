@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 from ..elements import (
     Callout,
+    CaptionList,
     CellStyle,
     CodeBlock,
     Element,
@@ -33,8 +34,8 @@ from ..assets import data_uri, path_reference
 from ..colors import BACKGROUND_COLORS, DARK_BACKGROUND_COLORS, DARK_TEXT_COLORS, TEXT_COLORS, for_dark, to_hex
 from ..highlight import html_css as highlight_css, html_spans, require_pygments
 from ..inline import Inline, InlineContent, has_span, map_spans
-from ..labels import callout_title, labels_for, toc_title
-from ..numbering import HTML_PREFIXES, Numbering, iter_elements
+from ..labels import callout_title, caption_list_title, labels_for, toc_title
+from ..numbering import HTML_PREFIXES, Numbering, iter_elements, listed_kinds, turns_landscape
 from ..page import segments
 from ..theme import Theme
 from ..toc import TocEntry, build_tree, collect_entries, find_tocs, heading_anchors
@@ -240,7 +241,8 @@ def page_css(report: "Report") -> str:
             )
             boxes.append(f"  @{edge}-{position} {{ content: {content}; {box_style} }}\n")
     margins = page.box(20, 18)
-    size = "" if page.is_default_size else f"  size: {page.width:g}mm {page.height:g}mm;\n"
+    landscape = turns_landscape(report)
+    size = "" if page.is_default_size and not landscape else f"  size: {page.width:g}mm {page.height:g}mm;\n"
     if not (boxes or size or page.margins is not None):
         return ""
     edge_css = "20mm 18mm" if page.margins is None else " ".join(f"{m:g}mm" for m in margins)
@@ -249,6 +251,16 @@ def page_css(report: "Report") -> str:
         # A picture as wide as a landscape page can be taller than it.
         room = page.height - margins[0] - margins[2]
         css += f"@media print {{ img {{ max-height: {room * 0.85:.0f}mm; object-fit: contain; }} }}\n"
+    if landscape:
+        turned = page.turned
+        room = turned.height - margins[0] - margins[2]
+        css += (
+            f"@page rs-landscape {{\n  size: {turned.width:g}mm {turned.height:g}mm;\n}}\n"
+            "@media print {\n"
+            "  .rs-landscape { page: rs-landscape; break-before: page; break-after: page; }\n"
+            f"  .rs-landscape img {{ max-height: {room * 0.85:.0f}mm; }}\n"
+            "}\n"
+        )
     # The first page has the title block instead of a header; a cover
     # page has neither header nor footer.
     edges = ("top", "bottom") if report.cover is not None else ("top",) if report.header is not None else ()
@@ -351,7 +363,7 @@ def _inline_lists(el: Element) -> list[list[InlineContent]]:
             out.extend(_inline_lists(item) if isinstance(item, ListElement) else [item])
         return out
     if isinstance(el, Table):
-        rows = [el.headers, *el.rows] + ([el.footer] if el.footer is not None else [])
+        rows = [[parts for _, parts, _ in el.header_groups], el.headers, *el.rows] + ([el.footer] if el.footer is not None else [])
         return [cell for row in rows for cell in row]
     if isinstance(el, DefinitionList):
         return [part for pair in el.items for part in pair]
@@ -435,6 +447,8 @@ class HtmlRenderer:
         for el in iter_elements(report):
             if isinstance(el, Section) and el.label:
                 self._anchors[id(el)] = f"sec-{el.label}"
+        self._listed = listed_kinds(report)
+        self._landscape = not report.page.is_portrait  # already sideways
         parts = [self._cover(report) if report.cover is not None else self._title_block(report, self._labels)]
         self._footnotes: list[str] = []
         for child in report.children:
@@ -508,8 +522,13 @@ class HtmlRenderer:
     def _render_element(self, el: Element) -> str:
         if isinstance(el, Section):
             level = el._level
+            turn = el.landscape and not self._landscape
+            self._landscape = self._landscape or turn
             out = [f"<h{level}{self._id(el)}>{self._numbered(el, el.title_parts)}</h{level}>\n"]
             out.extend(self._render_element(child) for child in el.children)
+            if turn:
+                self._landscape = False
+                out = ['<div class="rs-landscape">\n', *out, "</div>\n"]
             return "".join(out)
         if isinstance(el, Heading):
             return f"<h{el.level}{self._id(el)}>{self._numbered(el, el.parts)}</h{el.level}>\n"
@@ -563,6 +582,8 @@ class HtmlRenderer:
             return el.content + "\n" if el.format in ("html", "both") else ""
         if isinstance(el, TableOfContents):
             return self._toc(el)
+        if isinstance(el, CaptionList):
+            return self._caption_list(el)
         if isinstance(el, Callout):
             out = [
                 f'<div class="callout callout-{el.kind}">\n',
@@ -630,11 +651,35 @@ class HtmlRenderer:
         out.append(f"</{tag}>\n")
         return "".join(out)
 
-    def _target_id(self, el: "Figure | Table") -> str:
-        if not el.label:
+    def _caption_list(self, el: CaptionList) -> str:
+        items = self._numbering.captioned[el.kind]
+        if not items:
             return ""
-        prefix = "fig" if isinstance(el, Figure) else "tbl"
-        return f' id="{prefix}-{escape(el.label, quote=True)}"'
+        title = caption_list_title(el, self._labels)
+        label = escape(title or self._labels[f"list_of_{el.kind}s"], quote=True)
+        out = [f'<nav class="toc" aria-label="{label}">\n']
+        if title:
+            out.append(f'<div class="toc-title">{escape(title)}</div>\n')
+        out.append("<ul>\n")
+        out.extend(
+            f'<li><a href="#{self._target(item)}">{self._numbering.caption_label(item)}: '
+            f"{escape(item.caption)}</a></li>\n"
+            for item in items
+        )
+        out.append("</ul>\n</nav>\n")
+        return "".join(out)
+
+    def _target(self, el: "Figure | Table") -> str:
+        """The id of a figure or table that something links to, or ``""``."""
+        kind = "figure" if isinstance(el, Figure) else "table"
+        if el.label:
+            return f"{HTML_PREFIXES[kind]}-{escape(el.label, quote=True)}"
+        number = self._numbering.number(el)
+        return f"{kind}-{number}" if number and kind in self._listed else ""
+
+    def _target_id(self, el: "Figure | Table") -> str:
+        target = self._target(el)
+        return f' id="{target}"' if target else ""
 
     def _caption(self, el: "Figure | Table") -> str:
         label = self._numbering.caption_label(el)
@@ -665,24 +710,30 @@ class HtmlRenderer:
             out.extend(f'<col style="width:{w * 100:.4g}%">' for w in el.widths)
             out.append("</colgroup>\n")
         out.append("<thead>\n<tr>")
+        if el.header_groups:
+            for _, parts, colspan in el.header_groups:
+                span = f' colspan="{colspan}" scope="colgroup"' if colspan > 1 else ""
+                out.append(f'<th{span} style="text-align:center">{self._inline(parts)}</th>')
+            out.append("</tr>\n<tr>")
         for header, align in zip(el.headers, el.align):
             out.append(f'<th style="text-align:{align}">{self._inline(header)}</th>')
         out.append("</tr>\n</thead>\n<tbody>\n")
-        for i, row in enumerate(el.rows):
+        for i in range(len(el.rows)):
             out.append("<tr>")
-            for j, (cell, align) in enumerate(zip(row, el.align)):
-                out.append(self._td(cell, align, el.style_at(i, j)))
+            for j, cell, rowspan, colspan in el.row_cells(i):
+                out.append(self._td(cell, el.align[j], el.style_at(i, j), rowspan, colspan))
             out.append("</tr>\n")
         out.append("</tbody>\n")
         if el.footer is not None:
             out.append("<tfoot>\n<tr>")
-            for j, (cell, align) in enumerate(zip(el.footer, el.align)):
-                out.append(self._td(cell, align, el.footer_styles.get(j, CellStyle())))
+            for j, cell, colspan in el.footer_cells():
+                out.append(self._td(cell, el.align[j], el.footer_styles.get(j, CellStyle()), 1, colspan))
             out.append("</tr>\n</tfoot>\n")
         out.append("</table>\n")
         return "".join(out)
 
-    def _td(self, parts: list[InlineContent], align: str, style: CellStyle) -> str:
+    def _td(self, parts: list[InlineContent], align: str, style: CellStyle,
+            rowspan: int = 1, colspan: int = 1) -> str:
         # Named colours are classes, so they follow the theme; hex values
         # are inline styles.
         classes, css = [], [f"text-align:{align}"]
@@ -696,6 +747,8 @@ class HtmlRenderer:
             else:
                 classes.append(prefix + value)
         cls = f' class="{" ".join(classes)}"' if classes else ""
+        cls += f' rowspan="{rowspan}"' if rowspan > 1 else ""
+        cls += f' colspan="{colspan}"' if colspan > 1 else ""
         return f'<td{cls} style="{";".join(css)}">{self._inline(parts)}</td>'
 
     # -- inline ----------------------------------------------------------

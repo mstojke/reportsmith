@@ -240,7 +240,7 @@ class TestLatex:
         tex = Report("A & B", header=("{title}", "", ""), footer="Page {page} of {pages}").to_latex()
         assert "\\usepackage{fancyhdr}\n\\usepackage{lastpage}\n" in tex
         assert "\\fancyhead[L]{\\small\\color{black!60}A \\& B}" in tex
-        assert "\\fancyfoot[C]{\\small\\color{black!60}Page \\thepage of \\pageref*{LastPage}}" in tex
+        assert "\\fancyfoot[C]{\\small\\color{black!60}Page \\thepage{} of \\pageref*{LastPage}}" in tex
         plain = tex[tex.index("\\fancypagestyle{plain}"):].splitlines()[0]
         assert "fancyfoot[C]" in plain and "fancyhead" not in plain
 

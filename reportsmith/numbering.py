@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Iterator, Optional, Union
 
-from .elements import Container, Element, Equation, Figure, Heading, Section, Table
+from .elements import CaptionList, Container, Element, Equation, Figure, Heading, Section, Table
 from .labels import labels_for
 from .toc import heading_depth, iter_headings, plain_text
 
@@ -35,6 +35,18 @@ def iter_elements(container: Container) -> Iterator[Element]:
         yield child
         if isinstance(child, Container):
             yield from iter_elements(child)
+
+
+def listed_kinds(report: "Report") -> set[str]:
+    """Which of "figure" and "table" the report has a list of."""
+    return {el.kind for el in iter_elements(report) if isinstance(el, CaptionList)}
+
+
+def turns_landscape(report: "Report") -> bool:
+    """Whether some section turns the report's (portrait) pages sideways."""
+    return report.page.is_portrait and any(
+        isinstance(el, Section) and el.landscape for el in iter_elements(report)
+    )
 
 
 def kind_of(el: Captioned) -> str:
@@ -67,6 +79,8 @@ class Numbering:
                 if d <= depth:
                     self._sections[id(heading)] = ".".join(map(str, counters[:d]))
 
+        #: Numbered figures and tables, in document order.
+        self.captioned: dict[str, list[Captioned]] = {"figure": [], "table": []}
         figures_tables = {"figure": 0, "table": 0}
         equations = 0
         for el in iter_elements(report):
@@ -77,6 +91,7 @@ class Numbering:
                 kind = kind_of(el)
                 figures_tables[kind] += 1
                 self._numbers[id(el)] = figures_tables[kind]
+                self.captioned[kind].append(el)
                 if el.label:
                     self._add_label(el.label, kind, figures_tables[kind])
             elif isinstance(el, Equation) and el.label:

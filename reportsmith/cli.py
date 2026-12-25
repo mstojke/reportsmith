@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from urllib.parse import unquote
 
-from .elements import Image
+from .elements import Figure, Image
 from .numbering import iter_elements
 from .page import PAGE_SIZES, Page
 from .reader import add_markdown, document_title
@@ -60,6 +60,8 @@ def _parser() -> argparse.ArgumentParser:
     layout = build.add_argument_group("layout")
     yes_no = argparse.BooleanOptionalAction
     layout.add_argument("--toc", action=yes_no, help="add a table of contents")
+    layout.add_argument("--list-of-figures", action=yes_no, help="list the numbered figures")
+    layout.add_argument("--list-of-tables", action=yes_no, help="list the numbered tables")
     layout.add_argument("--section-numbers", action=yes_no, help="number the sections")
     layout.add_argument("--cover", action=yes_no, help="put the title on a cover page")
     layout.add_argument("--header", help="running header, e.g. '{title}'")
@@ -226,28 +228,40 @@ def make_report(text: str, settings: _Settings, name: str) -> Report:
     )
     if settings.flag("toc"):
         report.toc()
+    if settings.flag("list_of_figures"):
+        report.list_of_figures()
+    if settings.flag("list_of_tables"):
+        report.list_of_tables()
     add_markdown(report, text, math=math, skip_title=heading == title)
     return report
 
 
-def _place_images(images: list[tuple[Image, str]], base: Path, output: Path) -> None:
-    """Point images, whose paths are relative to the Markdown file, to where
-    this output needs them: the file itself when it is embedded, else a path
-    relative to the output."""
+def _place_images(images: list[tuple[Image, str]], figures: list[tuple[Figure, str]],
+                  base: Path, output: Path) -> None:
+    """Point images and figures, whose paths are relative to the Markdown
+    file, to where this output needs them: the file itself when it is
+    embedded, else a path relative to the output."""
     embedded = output.suffix.lower() in (".pdf", ".docx")
-    for image, src in images:
+    folder = output.resolve().parent
+
+    def place(src: str) -> str:
         path = _local(src, base)
         if embedded:
-            image.src = str(path)
-        elif output.resolve().parent != base:
-            try:
-                image.src = Path(os.path.relpath(path, output.resolve().parent)).as_posix()
-            except ValueError:  # another drive
-                image.src = path.as_posix()
-            if output.suffix.lower() != ".tex":
-                image.src = image.src.replace(" ", "%20")
-        else:
+            return str(path)
+        try:
+            return Path(os.path.relpath(path, folder)).as_posix()
+        except ValueError:  # another drive
+            return path.as_posix()
+
+    for image, src in images:
+        if not embedded and folder == base:
             image.src = src
+            continue
+        image.src = place(src)
+        if not embedded and output.suffix.lower() != ".tex":
+            image.src = image.src.replace(" ", "%20")
+    for figure, src in figures:
+        figure.source = place(src)
 
 
 def _local(src: str, base: Path) -> Path:
@@ -284,7 +298,8 @@ def _build(args: argparse.Namespace) -> None:
     images = [
         (el, el.src) for el in iter_elements(report) if isinstance(el, Image) and not _REMOTE.match(el.src)
     ]
-    for _, src in images:
+    figures = [(el, str(el.source)) for el in iter_elements(report) if isinstance(el, Figure)]
+    for _, src in [*images, *figures]:
         if not _local(src, base).is_file():
             warnings.warn(f"image not found: {src}", stacklevel=2)
 
@@ -295,7 +310,7 @@ def _build(args: argparse.Namespace) -> None:
             options["highlight"] = True
         if kind == "save_html":
             options["theme"] = settings.text("html_theme") or "auto"
-        _place_images(images, base, output)
+        _place_images(images, figures, base, output)
         output.parent.mkdir(parents=True, exist_ok=True)
         print(f"Wrote {report.save(output, **options)}")
 

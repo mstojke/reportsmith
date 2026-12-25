@@ -217,3 +217,80 @@ class TestListStart:
 
 def test_line_break_has_plain_text():
     assert LINE_BREAK == Inline("break", "\n")
+
+
+def report_from(text, **options):
+    r = Report("T", date="")
+    r.markdown(text, **options)
+    return r
+
+
+class TestAttributes:
+    def test_figure(self):
+        from reportsmith import Figure
+
+        figure = report_from('![A **bold** chart](a%20b.png "Sales"){#fig:a width=50%}').children[0]
+        assert isinstance(figure, Figure)
+        assert (figure.caption, figure.alt, figure.label, figure.width) == ("Sales", "A bold chart", "fig:a", 0.5)
+        assert report_from("![Alt](a.png){#x}").children[0].caption == "Alt"
+
+    def test_plain_image_is_not_numbered(self):
+        assert type(report_from("![Alt](a.png)").children[0]).__name__ == "Image"
+
+    def test_figure_in_a_list(self):
+        r = report_from("- item\n\n  ![Alt](a.png){#x}\n")
+        assert [type(c).__name__ for c in r.children] == ["ListElement", "Figure"]
+
+    @pytest.mark.parametrize("text, message", [
+        ("![](a.png){#x}", "caption"),
+        ("![a](a.png){width=500px}", "percentage"),
+        ("![a](a.png){width=0%}", "percentage"),
+        ("![a](https://x.y/a.png){#x}", "local"),
+    ])
+    def test_bad_figures(self, text, message):
+        with pytest.raises(ValueError, match=message):
+            report_from(text)
+
+    @pytest.mark.parametrize("before, after", [
+        ("", "\nTable: Costs *by* team {#tbl:c .striped}"),
+        ("", ": Costs by\nteam {#tbl:c .striped}"),
+        ("Table: Costs by team {#tbl:c .striped}\n\n", ""),
+    ])
+    def test_table_caption(self, before, after):
+        r = report_from(f"{before}| A |\n|---|\n| 1 |\n{after}\n\nend")
+        table, end = r.children
+        assert (table.caption, table.label, table.striped) == ("Costs by team", "tbl:c", True)
+        assert end.parts == ["end"]
+
+    def test_table_without_caption(self):
+        assert report_from("| A |\n|---|\n| 1 |\n\nTables: none").children[0].caption == ""
+
+    def test_equation_and_section(self):
+        r = report_from("# One {#sec:one .landscape}\n\n$$ x $$ {#eq:x}\n\nTwo {#two}\n===")
+        assert [(s.label, s.landscape) for s in r.children] == [("sec:one", True), ("two", False)]
+        assert r.children[0].children[0].label == "eq:x"
+
+    @pytest.mark.parametrize("text", ["Set {1, 2}", "Text {word}", "Code \\\\{#x}", "A {#}"])
+    def test_other_braces_are_text(self, text):
+        section = report_from(f"# {text}").children[0]
+        assert section.label == "" and "{" in "".join(map(str, section.title_parts))
+
+    def test_references(self):
+        md = report_from(
+            "See [@fig:a], [@fig:a; @sec:s], @fig:a. and [the *chart*](#fig:a); not a@fig:a, @other or [@smith2020].\n\n"
+            "![Alt](a.png){#fig:a}\n\n# S {#sec:s}"
+        ).to_markdown()
+        assert "See Figure 1, Figure 1, S, Figure 1. and the chart; not a@fig:a, @other or [@smith2020]." in md
+
+    def test_unknown_prefixed_reference(self):
+        with pytest.raises(ValueError, match="fig:nope"):
+            report_from("[@fig:nope]").to_markdown()
+
+    def test_reference_across_calls(self):
+        r = report_from("[@fig:a] [it](#fig:a)")
+        r.markdown("![Alt](a.png){#fig:a}")
+        assert "Figure 1 it\n" in r.to_markdown()
+
+    def test_reference_in_a_link_and_a_note(self):
+        md = report_from("[see @x](https://x.y)[^1]\n\n[^1]: Note @x\n\n# S {#x}").to_markdown()
+        assert "see S" in md and "Note @x" in md
